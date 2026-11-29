@@ -31,6 +31,7 @@ const initialData = {
   services: [],
   invoices: [],
   timeOff: [],
+  notes: [],
   people: [],
   users: [],
   settings: {
@@ -182,6 +183,7 @@ export function setDb(db) {
   if (!state.db.users) state.db.users = [];
   if (!state.db.people) state.db.people = [];
   if (!state.db.timeOff) state.db.timeOff = [];
+  if (!Array.isArray(state.db.notes)) state.db.notes = [];
   if (!state.db.settings.dividendSettings) state.db.settings.dividendSettings = [];
   if (!state.db.settings.engagements) state.db.settings.engagements = [];
   state._ix = new Map();

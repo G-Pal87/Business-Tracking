@@ -19,6 +19,7 @@ const VERSION = window._appV || '20260702c';
 // Adding a module: add a row here and its id to a nav group in buildSidebar().
 const ROUTES = [
   { id: 'home',                 label: 'Home',              icon: '🏡', file: 'home.js' },
+  { id: 'notes',                label: 'Notes',             icon: '🗒️', file: 'notes.js' },
   { id: 'properties',           label: 'Properties',        icon: '🏠', file: 'properties.js' },
   { id: 'payments',             label: 'Property Payments', icon: '💳', file: 'payments.js' },
   { id: 'str-rates',            label: 'STR Daily Rates',   icon: '🛏️', file: 'str-rates.js' },
@@ -359,6 +360,7 @@ async function boot() {
   // run before sign-in, loading str-rates + payments against an empty db.)
   scheduleStrGapBadge();
   scheduleElecBadge();
+  scheduleNotesBadge();
   scheduleCalendarSync();
   setInterval(scheduleCalendarSync, 30 * 60e3);
   // Global search, quick add and the theme toggle (modules/shell.js).
@@ -722,6 +724,7 @@ async function boot() {
     if (evt === 'data-loaded' || evt === 'dirty') {
       scheduleStrGapBadge();
       scheduleElecBadge();
+      scheduleNotesBadge();
     }
     if (evt === 'data-loaded') scheduleCalendarSync();
     if (evt === 'dirty') {
@@ -1045,7 +1048,7 @@ function buildUserFooter() {
 
 function buildSidebar(MODULES) {
   const navGroups = [
-    { title: 'Start', items: ['home'] },
+    { title: 'Start', items: ['home', 'notes'] },
     { title: 'Analysis', items: ['analytics', 'analytics-revenue', 'analytics-expenses', 'analytics-properties', 'analytics-str', 'analytics-cashflow', 'reconciliation', 'analytics-forecast', 'analytics-owner', 'analytics-personal', 'analytics-tax'] },
     { title: 'Operations', items: ['properties', 'payments', 'str-rates', 'expenses', 'dividends', 'tenants', 'electricity', 'vendors', 'inventory', 'company-structure', 'clients', 'invoices', 'time-off', 'forecast'] },
     { title: 'System', items: ['settings', 'activity', 'users'] }
@@ -1074,6 +1077,13 @@ function buildSidebar(MODULES) {
         const badge = document.createElement('span');
         badge.id = 'nav-str-gap-badge';
         badge.className = 'nav-item-badge danger';
+        badge.style.display = 'none';
+        item.appendChild(badge);
+      }
+      if (id === 'notes') {
+        const badge = document.createElement('span');
+        badge.id = 'nav-notes-badge';
+        badge.className = 'nav-item-badge warning';
         badge.style.display = 'none';
         item.appendChild(badge);
       }
@@ -1141,6 +1151,29 @@ function scheduleElecBadge() {
     }, err => {
       _elecBadgePending = false;
       console.warn('Electricity badge: could not load electricity.js', err);
+    });
+  };
+  if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 2000 });
+  else setTimeout(run, 500);
+}
+
+// Notes: expenses still to record + reminders due (core/notes.js).
+let _notesBadgePending = false;
+function scheduleNotesBadge() {
+  if (_notesBadgePending || !document.getElementById('nav-notes-badge')) return;
+  _notesBadgePending = true;
+  const run = () => {
+    import('./core/notes.js').then(m => {
+      _notesBadgePending = false;
+      const badge = document.getElementById('nav-notes-badge');
+      if (!badge) return;
+      let count = 0;
+      try { count = m.notesBadgeCount(); } catch (e) { console.error(e); }
+      badge.textContent = String(count);
+      badge.style.display = count > 0 ? '' : 'none';
+    }, err => {
+      _notesBadgePending = false;
+      console.warn('Notes badge: could not load notes.js', err);
     });
   };
   if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 2000 });

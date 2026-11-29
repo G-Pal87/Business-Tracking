@@ -13,13 +13,23 @@
 // included — the dashboards hold the owner / scope filters.
 import { state } from '../core/state.js';
 import { el, fmtDate } from '../core/ui.js';
-import { listActive, listActivePayments, generatePaymentSchedule, isReservationNight, isRentPayment, toEUR, formatEUR, invoiceCashDate } from '../core/data.js';
-import { navigate } from '../core/router.js';
+import { listActive, listActivePayments, generatePaymentSchedule, isReservationNight, isRentPayment, toEUR, formatEUR, invoiceCashDate, byId, formatMoney } from '../core/data.js';
+import { navigate, getModules } from '../core/router.js';
 import { todayYmd, addDaysYmd, diffDaysYmd, parseYmd, daysInMonth } from '../core/dates.js';
 import { isOwnerBlockSummary } from '../core/ical.js';
 import { getAttentionItems, openRentCheckModal } from './attention.js';
 import { calendarSyncProblems, propertySyncStatus, calSyncSettings, lastPull, refreshNow } from './calsync-app.js';
 import { classifyInvoice, invoiceDueDate, invoiceGrossEUR, invoiceNetEUR } from './analytics-helpers.js';
+import { notesToDo, upcomingReminders, noteTitle, isExpenseNote } from '../core/notes.js';
+
+// Notes open in the Notes page's own module instance (router descriptor).
+const notesModule = () => getModules().find(d => d.id === 'notes')?.load?.() || Promise.resolve(null);
+function openNote(id) {
+  notesModule().then(m => { const n = byId('notes', id); if (m && n) m.openNoteEditor(n, { onClose: () => draw() }); }).catch(e => console.error('[home] note', e));
+}
+function recordNoteExpense(id) {
+  notesModule().then(m => m?.recordExpense?.(id, () => navigate('home'))).catch(e => console.error('[home] note', e));
+}
 
 const WEEK_DAYS = 7;          // "This week" = today + the next 6 days
 const WEEK_MAX_ROWS = 8;
@@ -105,6 +115,7 @@ function attentionData(props, today) {
   const it = getAttentionItems(props, () => 1, today);
   // Calendar sync problems show in the status pill / sync card.
   it.checks = it.checks.filter(c => c.kind !== 'calsync');
+  try { it.notes = notesToDo(today); } catch (e) { console.error('[home] notes', e); it.notes = []; }
   return it;
 }
 
@@ -125,6 +136,20 @@ function todoItems(it, rerender) {
   for (const o of it.empty) act.push({ key: 'empty', icon: '⌂', tone: 'warning', rank: 3,
     title: `Find a tenant · ${o.prop.name}`, sub: o.since ? `Empty since ${fmtDate(o.since)} (${plural(o.days, 'day')})` : 'No tenant recorded',
     right: o.missedEUR ? `≈ ${eur0(o.missedEUR)} missed` : null, rightTone: 'warning', onClick: () => navigate('tenants') });
+  for (const n of it.notes || []) {
+    if (isExpenseNote(n)) {
+      const ex = n.expense || {};
+      const amt = Number(ex.amount) > 0 ? formatMoney(Number(ex.amount), ex.currency || 'EUR') : null;
+      act.push({ key: 'note-expense', icon: '⏳', tone: 'warning', rank: 1.5,
+        title: `Record expense · ${noteTitle(n)}`,
+        sub: [byId('properties', ex.propertyId)?.name, ex.date ? `paid ${fmtDate(ex.date)}` : '', 'from your notes'].filter(Boolean).join(' · '),
+        right: amt, rightTone: 'warning', onClick: () => recordNoteExpense(n.id) });
+    } else {
+      act.push({ key: 'note-reminder', icon: '✎', tone: 'info', rank: 2.5,
+        title: `Reminder · ${noteTitle(n)}`, sub: `${n.remindOn === todayYmd() ? 'Today' : `Since ${fmtDate(n.remindOn)}`} · from your notes`,
+        onClick: () => openNote(n.id) });
+    }
+  }
   for (const c of it.checks) tidy.push({ key: 'checks', icon: '✎', tone: 'accent',
     title: c.prop.name, sub: c.text,
     onClick: c.kind === 'rent' ? () => openRentCheckModal(c.issue, rerender)
@@ -243,6 +268,10 @@ function weekEvents(props, strProps, stays, today) {
     ev.push({ date: due, order: 4, kind: 'invoice', badge: '#', label: 'Invoice due', tone: 'accent', title: `#${i.number || '—'} · ${clients.get(i.clientId) || i.clientName || 'Client'}`,
       sub: 'payment due', right: eur0(invoiceGrossEUR(i)), onClick: () => navigate('invoices') });
   }
+  for (const n of upcomingReminders(today, WEEK_DAYS)) {
+    ev.push({ date: n.remindOn, order: 5, kind: 'reminder', badge: '⏰', label: 'Reminder', tone: 'accent', title: noteTitle(n),
+      sub: 'from your notes', onClick: () => openNote(n.id) });
+  }
   ev.sort((a, b) => a.date.localeCompare(b.date) || a.order - b.order || a.title.localeCompare(b.title));
   return ev;
 }
@@ -255,7 +284,7 @@ function buildWeek(ev, today) {
   const sum = [
     counts.checkin && plural(counts.checkin, 'check-in'), counts.checkout && plural(counts.checkout, 'check-out'),
     counts.rent && plural(counts.rent, 'rent payment'), (counts['lease-start'] || counts['lease-end']) && plural((counts['lease-start'] || 0) + (counts['lease-end'] || 0), 'lease change'),
-    counts.invoice && plural(counts.invoice, 'invoice')
+    counts.invoice && plural(counts.invoice, 'invoice'), counts.reminder && plural(counts.reminder, 'reminder')
   ].filter(Boolean).join(' · ');
   let last = '';
   const showAll = _expanded.has('week:all');

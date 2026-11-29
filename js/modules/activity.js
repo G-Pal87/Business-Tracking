@@ -22,6 +22,7 @@ const COLL = {
   dividends:         ['Dividend', 'dividends', 'dividends'],
   electricityCycles: ['Electricity cycle', 'electricity cycles', 'electricity'],
   timeOff:           ['Time off', 'time-off entries', 'time-off'],
+  notes:             ['Note', 'notes', 'notes', async (id) => { const m = await import('./notes.js'); const n = byId('notes', id); if (n) m.openNoteEditor(n); }],
   forecasts:         ['Forecast', 'forecasts', 'forecast'],
   people:            ['Person', 'people', 'company-structure'],
   services:          ['Service', 'services', 'clients'],

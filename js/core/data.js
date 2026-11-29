@@ -258,6 +258,10 @@ export function activityRecordLabel(collection, r) {
     case 'electricityCycles':
       label = join('Electricity', _actName('properties', r.propertyId), _actDay(r.endDate || r.startDate));
       break;
+    case 'notes':
+      // Private notes stay private in the shared change history too.
+      label = r.shared ? join(r.kind === 'expense' ? 'Expense to record' : 'Note', String(r.title || '').trim() || String(r.body || '').trim().split('\n')[0]) : 'Private note';
+      break;
     case 'timeOff':
       label = join('Time off', r.personName || _actName('people', r.personId), _actDay(r.startDate));
       break;
@@ -291,15 +295,19 @@ function _actSame(a, b) {
 }
 
 // Field-level diff of two versions of a record: [{ field, from, to }].
-export function activityDiff(prev, next) {
+// Notes: which fields changed is recorded, never their text (a note can be
+// private, and the change history is shared).
+const ACTIVITY_NO_VALUES = new Set(['notes']);
+export function activityDiff(prev, next, collection = '') {
   const out = [];
   if (!prev || !next || prev === next) return out;
+  const hideAll = ACTIVITY_NO_VALUES.has(collection);
   const keys = new Set([...Object.keys(prev), ...Object.keys(next)]);
   for (const k of keys) {
     if (ACTIVITY_NOISE.has(k) || k.startsWith('_') || k === 'id') continue;
     const a = prev[k], b = next[k];
     if (_actSame(a, b)) continue;
-    if (ACTIVITY_SECRET.test(k)) out.push({ field: k, from: null, to: null, hidden: true });
+    if (hideAll || ACTIVITY_SECRET.test(k)) out.push({ field: k, from: null, to: null, hidden: true });
     else out.push({ field: k, from: _actValue(a), to: _actValue(b) });
     if (out.length >= ACTIVITY_MAX_CHANGES) break;
   }
@@ -429,7 +437,7 @@ export function upsert(collection, item) {
     // prev === item: the caller edited the stored object in place — the
     // old values are gone, so the entry records the edit without a diff.
     if (isNew) _logActivity(collection, 'create', item);
-    else _logActivity(collection, 'update', item, prev && prev !== item ? activityDiff(prev, item) : undefined);
+    else _logActivity(collection, 'update', item, prev && prev !== item ? activityDiff(prev, item, collection) : undefined);
   }
   if (isNew) {
     arr.push(item);
@@ -1897,8 +1905,11 @@ export function listDeletedRecords() {
     if (!Array.isArray(state.db[collection])) return;
     if (collection === 'syncConflicts') return; // dismissed conflict notes, not user records
     if (collection === ACTIVITY_COLLECTION) return; // change history, not user records
+    const me = state.session?.userId;
     state.db[collection]
       .filter(item => item && item.deletedAt)
+      // Someone else's private note stays hidden in Trash too.
+      .filter(item => collection !== 'notes' || item.shared === true || !item.ownerId || item.ownerId === me)
       .forEach(item => records.push({ key: `${collection}:${item.id}`, collection, item }));
   });
   return records;

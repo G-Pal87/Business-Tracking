@@ -11,6 +11,7 @@ import {
 import { PROPERTY_TYPES, PROPERTY_STATUSES, CURRENCIES, OWNERS, VENDOR_ROLES, PROPERTY_CHANNELS, EXPENSE_CATEGORIES, VALUATION_SOURCES } from '../core/config.js';
 import { openExpenseForm } from './expenses.js';
 import { navigate } from '../core/router.js';
+import { mountLinkedNotes } from '../core/notes.js';
 import { uploadGithubFileEncrypted, uploadGithubBytesEncrypted, deleteGithubFile, fetchGithubFileEncrypted } from '../core/github.js';
 import { todayYmd, thisMonthYm, addMonthsYmd, addDaysYmd } from '../core/dates.js';
 import { openFileSafely, base64ToBytes, prepareUploadFiles, prepTrackerForButton, storagePathWithExt } from '../core/files.js';
@@ -646,6 +647,11 @@ export function openDetail(id, preStats) {
     closeModal();
     setTimeout(() => navigate('properties'),250);
   }});
+
+  // Notes linked to this property (js/modules/notes.js).
+  const notesSlot = el('div', { class: 'prop-notes-slot' });
+  body.appendChild(notesSlot);
+  mountLinkedNotes(notesSlot, 'properties', id, { reopen: () => setTimeout(() => { if (byId('properties', id)) openDetail(id); }, 60) });
 
   // navigate() closes any open modal, so wait until none is: the delete
   // confirm replaces this modal (firing onClose) and the detail then reopens.

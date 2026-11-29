@@ -12,6 +12,7 @@ import * as router from '../core/router.js';
 import { el, toast, hasUnsavedModalEdits, fmtDate } from '../core/ui.js';
 import { listActive, byId, derivedCache, formatMoney } from '../core/data.js';
 import { EXPENSE_CATEGORIES } from '../core/config.js';
+import { visibleNotes, noteTitle, noteHaystack, isOpenExpense } from '../core/notes.js';
 
 let mounted = false;
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
@@ -71,7 +72,7 @@ function prefillPageSearch(term, hint) {
 }
 
 // ── Search index ─────────────────────────────────────────────────────────────
-const COLLECTIONS = ['properties', 'tenants', 'clients', 'vendors', 'invoices', 'payments', 'expenses'];
+const COLLECTIONS = ['properties', 'tenants', 'clients', 'vendors', 'invoices', 'payments', 'expenses', 'notes'];
 const indexCache = derivedCache(COLLECTIONS);
 
 const amountStr = a => {
@@ -91,6 +92,7 @@ const GROUPS = [
   { key: 'invoices', label: 'Invoices', route: 'invoices', hint: 'filter' },
   { key: 'payments', label: 'Payments', route: 'payments', hint: 'payment' },
   { key: 'expenses', label: 'Expenses', route: 'expenses', hint: 'expense' },
+  { key: 'notes', label: 'Notes', route: 'notes', hint: 'notes' },
 ];
 
 function buildIndex() {
@@ -114,6 +116,8 @@ function buildIndex() {
     const cat = EXPENSE_CATEGORIES[e.category]?.label || e.category || '';
     return { id: e.id, title: e.description || cat || 'Expense', date: e.date || '', hay: lc(e.description, vendor, cat, amountStr(e.amount), propName(e.propertyId)) };
   });
+  // Only notes this user may see (shared, or their own).
+  out.notes = visibleNotes().map(n => ({ id: n.id, title: noteTitle(n), date: new Date(n.updatedAt || 0).toISOString().slice(0, 10), hay: noteHaystack(n) }));
   return out;
 }
 function getIndex() {
@@ -136,6 +140,7 @@ function subtitle(group, id) {
     case 'vendors': bits.push(r.company, r.phone || r.email); break;
     case 'invoices': bits.push(r.issueDate ? fmtDate(r.issueDate) : '', formatMoney(r.total, r.currency), r.status); break;
     case 'payments': bits.push((r.guestName || r.tenantId) ? prop(r.propertyId) : '', r.date ? fmtDate(r.date) : '', formatMoney(r.amount, r.currency), r.confirmationCode || r.airbnbRef); break;
+    case 'notes': bits.push(r.archived ? 'archived' : '', isOpenExpense(r) ? 'expense to record' : '', r.done ? 'done' : '', (r.tags || []).map(t => '#' + t).join(' ')); break;
     case 'expenses': bits.push(prop(r.propertyId) || 'Company', r.date ? fmtDate(r.date) : '', formatMoney(r.amount, r.currency), (r.vendorId && byId('vendors', r.vendorId)?.name) || r.vendor); break;
   }
   return bits.filter(Boolean).join(' · ');
@@ -206,6 +211,7 @@ async function openResult(group, id, query) {
     if (group === 'invoices' && m?.openPreview) return m.openPreview(id);
     if (group === 'payments' && m?.openPaymentForm && rec) return m.openPaymentForm(rec);
     if (group === 'expenses' && m?.openExpenseForm) return m.openExpenseForm(id);
+    if (group === 'notes' && m?.openNoteEditor && rec) return m.openNoteEditor(rec);
   } catch (e) { console.error('[shell] open', e); }
   // No exported opener (tenants, vendors): filter the page to that record.
   prefillPageSearch(rec?.name || query, g.hint);
@@ -347,6 +353,8 @@ const QA_ITEMS = [
   { key: 'payment', label: 'Payment', route: 'payments', icon: '+' },
   { key: 'invoice', label: 'Invoice', route: 'invoices', icon: '#' },
   { key: 'receipt', label: 'Receipt photo', route: 'expenses', icon: '◉' },
+  { key: 'todo-expense', label: 'Expense to record later', route: 'notes', icon: '⏳' },
+  { key: 'note', label: 'Note', route: 'notes', icon: '✎' },
 ];
 
 function buildQuickMenu() {
@@ -378,7 +386,7 @@ function buildQuickMenu() {
 
 function openQuickMenu(anchor) {
   if (!qaMenu) buildQuickMenu();
-  preload(['expenses', 'payments', 'invoices']);
+  preload(['expenses', 'payments', 'invoices', 'notes']);
   qaAnchor = anchor;
   qaMenu.hidden = false;
   qaMenu.classList.toggle('from-fab', anchor === fab);
@@ -408,6 +416,12 @@ async function quickAdd(key) {
     return;
   }
   if (hasUnsavedModalEdits()) { toast('Save or close the open form first', 'info', 2500); return; }
+  if (key === 'note' || key === 'todo-expense') {
+    const nm = await ns('notes');
+    if (nm?.openNoteEditor) return nm.openNoteEditor(key === 'note' ? {} : { kind: 'expense' });
+    await goTo('notes');
+    return;
+  }
   const route = { expense: 'expenses', payment: 'payments', invoice: 'invoices' }[key];
   const m = await ns(route);
   try {

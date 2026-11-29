@@ -1251,7 +1251,7 @@ function openForm(existing, defaults = {}, onSave = null) {
       }
     });
     closeModal();
-    const proceed = () => { if (onSave) onSave(); else navigate('expenses'); };
+    const proceed = () => { if (onSave) onSave(r); else navigate('expenses'); };
     const savedYear = String(r.date || '').slice(0, 4);
     const hasRate = !!(state.db.settings?.fxRates?.yearRates || {})[savedYear];
     if (r.currency === 'HUF' && savedYear && !hasRate) {
