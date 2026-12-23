@@ -9,6 +9,7 @@ import { publishSnapshotBranch, fetchBranchFileText, dispatchRepoEvent } from '.
 import { AIRBNB_CLEANING_FEE } from '../core/config.js';
 import { feeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, weekendFactor, isWeekendNight, leadDays, isLastMinute, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
 import { growthFor, selectPools, netOfDeductions, OWN_YEAR_NIGHTS, LONG_STAY_NIGHTS, LONG_STAY_WEIGHT } from '../core/pricing-model.js';
+import { buildAirbnbList, rowStatus } from '../core/airbnb-list.js';
 import { openPaymentForm } from './payments.js';
 import { todayYmd, addDaysYmd, addMonthsYmd } from '../core/dates.js';
 import { strategySettings, resolveStrategy, strategyEffect, STRATEGY_LABEL, STRATEGIES, SOURCE_LABEL, gapRunLength, specialDateFor, clampRate, GAP_DEFAULTS } from '../core/pricing-strategy.js';
@@ -403,8 +404,9 @@ function buildPricedSuggester(propertyId, histMap) {
       if (run) { rate *= 1 - gapPct / 100; extras.push(`Gap night −${gapPct}% (${run}-night gap between bookings)`); }
     }
     const c = clampRate(rate, minRate, maxRate);
+    const listRate = clampRate(s.rate * (1 + eff.pct / 100) * (sp ? 1 + sp.pct / 100 : 1), minRate, maxRate).rate;
     if (c.capped) extras.push(c.capped === 'min' ? `Kept at your minimum ${Math.round(minRate)}` : `Kept at your maximum ${Math.round(maxRate)}`);
-    return { ...s, historyRate: s.rate, rate: c.rate, adr: s.adr * (c.rate / s.rate),
+    return { ...s, historyRate: s.rate, listRate, special: sp?.label || null, rate: c.rate, adr: s.adr * (c.rate / s.rate),
       strategy: { ...eff, strategy: r.strategy, source: r.source }, extras, capped: c.capped };
   };
 }
@@ -1470,6 +1472,8 @@ function build() {
   wrap.appendChild(syncBanner);
   wrap.appendChild(guestFeeReminder());
   wrap.appendChild(gapBanner);
+  const listEl = el('div', {});
+  wrap.appendChild(listEl);
   wrap.appendChild(kpiRow);
   wrap.appendChild(calCard);
   wrap.appendChild(analysisEl);
@@ -1501,6 +1505,9 @@ function build() {
     }
 
     renderGapBanner(gapBanner, _propId, rerender);
+    renderAirbnbList(listEl, { propertyId: _propId, suggest, ccy, onRerender: rerender, onMonth: ym => {
+      _anchor = ym; rerender(); calCard.scrollIntoView({ block: 'start' });
+    } });
     renderKpis(kpiRow, { histMap, suggest, blocked, year, month1, ccy, propertyId: _propId });
     renderCalendar(calCard, { histMap, suggest, blocked, blockInfo, year, month1, ccy, minR, maxR, propertyId: _propId, onAutoRefresh: rerender });
     renderAnalysis(analysisEl, { propertyId: _propId, year, month1, ccy, onRerender: rerender });
@@ -1526,6 +1533,74 @@ function shiftMonth(anchor, delta) {
   while (m < 1)  { m += 12; y--; }
   while (m > 12) { m -= 12; y++; }
   return `${y}-${String(m).padStart(2, '0')}`;
+}
+
+// ── Enter into Airbnb ─────────────────────────────────────────────────────────
+// The next 12 months as the prices to type into Airbnb. What was typed is
+// remembered on the property, so a later change in the suggestion shows up.
+let _listOpen = true;
+function renderAirbnbList(host, { propertyId, suggest, ccy, onRerender, onMonth }) {
+  host.innerHTML = '';
+  const fs = feeSettings(state.db.settings?.airbnb);
+  const targets = new Map();
+  const targetOf = ym => {
+    if (!targets.has(ym)) targets.set(ym, getConfirmedTarget(propertyId, ym));
+    return targets.get(ym);
+  };
+  // A confirmed target is the price for its whole month, as on the calendar.
+  const priceOf = date => {
+    const weekend = isWeekendNight(date);
+    const t = targetOf(date.slice(0, 7));
+    if (t) return { price: t.targetADR * weekendFactor(date, fs), weekend, special: null };
+    const s = suggest(date);
+    return s ? { price: s.listRate, weekend, special: s.special } : null;
+  };
+  const rows = buildAirbnbList(priceOf, todayStr());
+  const entered = byId('properties', propertyId)?.airbnbEntered || {};
+  const left = rows.filter(r => ['todo', 'changed'].includes(rowStatus(r, entered[r.key]))).length;
+
+  const save = (key, value) => {
+    const prop = byId('properties', propertyId);
+    if (!prop) return;
+    const next = { ...(prop.airbnbEntered || {}) };
+    if (value) next[key] = value; else delete next[key];
+    upsert('properties', { ...prop, airbnbEntered: next });
+    onRerender();
+  };
+  const money = v => (v != null ? formatMoney(v, ccy, { maxFrac: 0 }) : '—');
+  const day = d => `${Number(d.slice(8))} ${MONTHS[Number(d.slice(5, 7)) - 1].slice(0, 3)}`;
+  const line = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px';
+
+  // Flex, not grid: on narrow screens the stylesheet stacks every grid.
+  const COL = { dates: 'flex:1 1 150px', price: 'flex:0 0 56px', status: 'flex:1 1 130px' };
+  const cell = (w, child) => el('div', { style: `${w};min-width:0` }, child);
+
+  const box = el('details', { class: 'card mb-16', style: 'padding:12px 16px' });
+  box.open = _listOpen;
+  box.addEventListener('toggle', () => { _listOpen = box.open; });
+  box.appendChild(el('summary', { style: 'cursor:pointer;font-weight:700' },
+    `Enter into Airbnb — ${left ? `${left} to do` : 'all entered'}`));
+  box.appendChild(el('div', { class: 'fx-hint', style: 'margin:6px 0' },
+    'Type these into Airbnb\'s calendar, then tick each row. Last-minute and gap-night discounts aren\'t included.'));
+  box.appendChild(el('div', { style: `${line};color:var(--text-muted);font-size:11px` },
+    cell(COL.dates, 'Dates'), cell(COL.price, 'Sun–Thu'), cell(COL.price, 'Fri/Sat'), cell(COL.status, 'Status')));
+  for (const r of rows) {
+    const was = entered[r.key];
+    const status = rowStatus(r, was);
+    const own = r.type === 'month' && targetOf(r.ym);
+    const mon = `${MONTHS[Number(r.ym.slice(5, 7)) - 1]} ${r.ym.slice(0, 4)}`;
+    const name = r.type === 'month'
+      ? el('button', { type: 'button', class: 'btn sm ghost', style: 'justify-self:start;padding-left:0', title: 'Show this month in the calendar', onClick: () => onMonth(r.ym) },
+        `${mon}${own ? ' · your price' : ''}`)
+      : el('span', {}, `${r.label} · ${r.from === r.to ? day(r.from) : `${day(r.from)} – ${day(r.to)}`}`);
+    const mark = () => save(r.key, { wd: r.wd, we: r.we, at: todayStr() });
+    const action = status === 'none' ? el('span', { class: 'muted' }, 'No history yet')
+      : status === 'todo' ? button('Mark entered', { variant: 'sm', onClick: mark })
+      : status === 'entered' ? el('span', {}, '✓ Entered ', button('Undo', { variant: 'sm ghost', onClick: () => save(r.key, null) }))
+      : el('span', { style: 'color:#f59e0b' }, `Changed, was ${money(was.wd)} / ${money(was.we)} `, button('Mark entered', { variant: 'sm', onClick: mark }));
+    box.appendChild(el('div', { style: line }, cell(COL.dates, name), cell(COL.price, el('strong', {}, money(r.wd))), cell(COL.price, el('strong', {}, money(r.we))), cell(COL.status, action)));
+  }
+  host.appendChild(box);
 }
 
 // ── KPI cards ─────────────────────────────────────────────────────────────────
@@ -1907,19 +1982,9 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
       const mon = MONTHS[Number(date.slice(5, 7)) - 1], yr = date.slice(0, 4);
       const cur = s.pools.find(p => p.yearsAgo === 0), priors = s.pools.filter(p => p.yearsAgo > 0);
       const nightsTxt = n => `${n} night${n !== 1 ? 's' : ''}`;
-      const why = cur && !priors.length ? `Based on ${nightsTxt(cur.entries.length)} of ${mon} ${yr} already booked on Airbnb.`
-        : cur ? `Based on ${nightsTxt(cur.entries.length)} of ${mon} ${yr} already booked, plus ${priors.map(p => `${p.yr2} (${nightsTxt(p.entries.length)})`).join(' and ')}.`
-        : priors.length ? `No ${mon} ${yr} bookings yet — based on ${mon} in ${priors.map(p => `${p.yr2} (${nightsTxt(p.entries.length)})`).join(' and ')}.`
-        : 'Little history for this month — based on the property\'s overall average.';
-      const src = s.sources || [];
-      const splitN = src.filter(e => e.feeModel === 'split').length, lmN = src.filter(e => isLastMinute(e.lead)).length;
+      const from = [cur ? `${mon} ${yr} (${nightsTxt(cur.entries.length)})` : '', ...priors.map(p => `${mon} ${p.yr2} (${nightsTxt(p.entries.length)})`)].filter(Boolean).join(' and ')
+        || 'the property\'s overall average';
       const fmt0 = v => formatMoney(Math.round(v), ccy, { maxFrac: 0 });
-      const notes = [
-        splitN ? (fs.feeProtect === 'guest' ? `Old-fee bookings at what their guests paid (+${fs.guestFeePct}% guest fee${fs.cleaningStrategy === 'keep' ? ', cleaning fee unchanged' : ''})` : 'Old-fee bookings raised so you receive the same') : '',
-        lmN ? `${nightsTxt(lmN)} booked last-minute count half` : '',
-        s.weekendUpliftPct ? `Weekend +${s.weekendUpliftPct}%` : '',
-        growthText(s.growthPct, s.growth)
-      ].filter(Boolean);
       const confColor = s.confidence === 'high' ? '#10b981' : s.confidence === 'medium' ? '#f59e0b' : '#ef4444';
       const disc = target?.discountPct != null ? target.discountPct : (state.db.settings?.airbnb?.globalDiscountPct || 0);
       // A confirmed target is what's published — lead with it; the history-based suggestion follows.
@@ -1932,16 +1997,16 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
           el('div', { style: 'font-size:24px;font-weight:700;line-height:1.2' }, fmt0(price))),
         target ? el('span', { style: 'font-size:12px;color:var(--text-muted)' }, `history suggests ${fmt0(s.rate)}`)
           : el('span', { style: `color:${confColor};font-size:12px;font-weight:600` }, `● ${confLabel}`)));
-      glance.appendChild(el('div', { style: 'font-size:13px;margin-top:8px;line-height:1.45' }, `Why: ${why}`));
-      if (notes.length) glance.appendChild(el('div', { style: 'font-size:12px;color:var(--text-muted);margin-top:2px;line-height:1.45' }, notes.join(' · ')));
-      if (s.strategy && !target) {
-        const st = s.strategy;
-        const moved = Math.abs(s.rate - s.historyRate) > 0.005;
-        const extra = (s.extras || []).length ? ` · ${s.extras.join(' · ')}` : '';
-        glance.appendChild(el('div', { style: 'font-size:12px;margin-top:4px;line-height:1.45' },
-          el('strong', {}, 'Strategy: '), `${st.note}${extra}${moved ? ` → history rate ${fmt0(s.historyRate)} becomes ${fmt0(s.rate)}` : ''}`,
-          el('span', { class: 'muted' }, ` (${SOURCE_LABEL[st.source]})`)));
-      }
+      const weekendLine = isWeekendNight(date) && fs.weekendUpliftPct ? `Friday/Saturday: +${fs.weekendUpliftPct}%` : '';
+      const lines = target
+        ? [`Your own price for ${mon}: ${fmt0(target.targetADR)}`, weekendLine, `Without it, the app would suggest ${fmt0(s.rate)}`]
+        : [`Starting price: ${fmt0(s.weekdayRate)}, from ${from}`,
+          s.growthPct ? `Already includes ${s.growthPct > 0 ? '+' : ''}${s.growthPct}% yearly growth` : 'No growth uplift',
+          weekendLine,
+          s.strategy && s.strategy.strategy !== 'balanced' ? s.strategy.note : '',
+          ...(s.extras || [])];
+      glance.appendChild(el('div', { style: 'font-size:13px;margin-top:8px;line-height:1.6' },
+        ...lines.filter(Boolean).map(t => el('div', {}, t))));
       glance.appendChild(el('div', { style: 'display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin-top:8px;padding-top:8px;border-top:1px solid var(--border)' },
         el('span', {}, el('span', { class: 'muted' }, 'You receive '), el('strong', {}, `≈ ${fmt0(payoutForRate(price, fs))}`)),
         el('span', {}, el('span', { class: 'muted' }, 'Website '), el('strong', {}, fmt0(price * (1 - disc / 100))), el('span', { class: 'muted' }, disc ? ` (−${disc}%)` : ' (no discount set)'))));
