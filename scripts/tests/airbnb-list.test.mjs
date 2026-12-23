@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildAirbnbList, rowStatus } from '../../js/core/airbnb-list.js';
-import { strategySettings, resolveStrategy, adjustFor } from '../../js/core/pricing-strategy.js';
+import { strategySettings, resolveStrategy, adjustFor, upliftNote } from '../../js/core/pricing-strategy.js';
 import { propertyFeeSettings } from '../../js/core/airbnb-fees.js';
 import { finishedNights } from '../../js/core/pricing-model.js';
 
@@ -66,4 +66,11 @@ test('your % change: a month replaces the all-months figure, 0 included', () => 
   assert.deepEqual(adjustFor(prop, '2027-08'), { pct: 25, source: 'month' });
   assert.equal(adjustFor(prop, '2027-01').pct, 0);
   assert.equal(adjustFor({}, '2027-01').pct, 0);
+});
+
+test('the row note shows growth, your change and the combined figure', () => {
+  assert.equal(upliftNote(8, 0), 'includes +8% growth');
+  assert.equal(upliftNote(0, 0), 'no growth');
+  assert.equal(upliftNote(0, -5), 'your change −5%, no growth');
+  assert.equal(upliftNote(8, 10), '+8% growth, +10% yours = +19%');
 });

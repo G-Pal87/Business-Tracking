@@ -133,6 +133,16 @@ export function adjustFor(prop, ym) {
   return { pct: 0, source: null };
 }
 
+// The note under a price: yearly growth, your own change and what the two come
+// to together (they multiply: +8% then +10% is +19%, not +18%).
+export function upliftNote(growthPct, changePct) {
+  const sign = v => `${v > 0 ? '+' : '−'}${Math.abs(v)}%`;
+  if (!changePct) return growthPct ? `includes ${sign(growthPct)} growth` : 'no growth';
+  if (!growthPct) return `your change ${sign(changePct)}, no growth`;
+  const total = Math.round(((1 + growthPct / 100) * (1 + changePct / 100) - 1) * 100);
+  return `${sign(growthPct)} growth, ${sign(changePct)} yours = ${total ? sign(total) : '0%'}`;
+}
+
 // ── Price limits ─────────────────────────────────────────────────────────────
 // A property's minimum / maximum Airbnb rate; null = no limit.
 export function clampRate(rate, min, max) {

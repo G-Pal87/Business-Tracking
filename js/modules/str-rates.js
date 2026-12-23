@@ -12,7 +12,7 @@ import { growthFor, selectPools, netOfDeductions, finishedNights, OWN_YEAR_NIGHT
 import { buildAirbnbList, rowStatus } from '../core/airbnb-list.js';
 import { openPaymentForm } from './payments.js';
 import { todayYmd, addDaysYmd, addMonthsYmd } from '../core/dates.js';
-import { strategySettings, resolveStrategy, strategyEffect, STRATEGY_LABEL, STRATEGIES, SOURCE_LABEL, gapRunLength, specialDateFor, clampRate, adjustFor, GAP_DEFAULTS } from '../core/pricing-strategy.js';
+import { strategySettings, resolveStrategy, strategyEffect, STRATEGY_LABEL, STRATEGIES, SOURCE_LABEL, gapRunLength, specialDateFor, clampRate, adjustFor, upliftNote, GAP_DEFAULTS } from '../core/pricing-strategy.js';
 import { calendarSyncTick, renderSyncBanner, syncLine, refreshNow, calSyncSettings } from './calsync-app.js';
 
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
@@ -1723,7 +1723,7 @@ function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender,
     }
     // How much yearly growth this row's price carries (none on your own price).
     const g = own ? null : suggest(r.from)?.growthPct;
-    const growthNote = own ? 'no growth added' : g == null ? '' : g ? `includes ${g > 0 ? '+' : ''}${g}% growth` : 'no growth';
+    const growthNote = own ? 'no growth added' : g == null ? '' : upliftNote(g, adjustFor(prop, r.ym).pct);
     box.appendChild(el('div', { class: `str-row${status === 'entered' ? ' is-done' : ''}` },
       el('div', { class: 'str-dates' }, name, el('div', { class: 'str-growth' }, growthNote)), el('div', { class: 'str-price' }, money(r.wd)),
       el('div', { class: 'str-price' }, money(r.we)),
