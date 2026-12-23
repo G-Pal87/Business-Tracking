@@ -1501,6 +1501,23 @@ function build() {
   bar.appendChild(field('Weekend %', wkndI, 'Added on Friday and Saturday nights for this property. Empty = the figure in Settings.'));
   bar.appendChild(field('Yearly growth %', growI, "How much last year's prices are raised per year. Empty = measured from this property's history."));
   bar.appendChild(sitePriceBtn);
+  // Drops this property's confirmed targets from this month on, so the app's
+  // suggestions apply again. Past months keep theirs: STR Performance compares
+  // against them.
+  bar.appendChild(button('Reset my prices to suggested', { variant: 'sm ghost', onClick: async () => {
+    const prop = byId('properties', _propId);
+    if (!prop) return;
+    const mine = (state.db.strRateTargets || []).filter(t => t.propertyId === prop.id && !t.deletedAt && t.month >= thisMonth());
+    if (!mine.length) { toast(`${prop.name} has no prices of your own from this month on`, 'info'); return; }
+    const list = mine.map(t => `${MONTHS[Number(t.month.slice(5, 7)) - 1]} ${t.month.slice(0, 4)}`);
+    const ok = await confirmDialog(
+      `Remove your own price for ${mine.length} month(s) of "${prop.name}" (${list.join(', ')})? The suggested prices apply again. This can't be undone here.`,
+      { danger: true, okLabel: 'Reset' });
+    if (!ok) return;
+    for (const t of mine) softDelete('strRateTargets', t.id);
+    toast(`Reset ${mine.length} month(s) to the suggested price`, 'success');
+    rerender();
+  }}));
   bar.appendChild(publishBtn);
   bar.hidden = !_drawerOpen;
   const drawerBtn = button('⚙ Property settings', { variant: 'sm ghost', onClick: () => {
