@@ -88,7 +88,7 @@ function wireCollapsible(key, header, body, chevron, onFirstOpen = null) {
 // isn't listed falls into the last tab, so a new card is never lost.
 const SETTINGS_TABS = [
   { id: 'business', label: 'Business',            keys: ['business-info', 'service-catalog', 'huf-eur-rates', 'reservation-expense-rules'] },
-  { id: 'str',      label: 'Short-term rentals',  keys: ['str-airbnb'] },
+  { id: 'str',      label: 'Short-term rentals',  keys: ['str-fees', 'str-pricing', 'str-special', 'str-website', 'str-calendar'] },
   { id: 'security', label: 'Security & devices',  keys: ['encryption', 'devices'] },
   { id: 'data',     label: 'Data & sync',         keys: ['github', 'sync-conflicts', 'trash', 'activity-log', 'repository-maintenance', 'debugExport', 'data'] }
 ];
@@ -343,7 +343,7 @@ function build() {
   cards.push(buildDevicesCard()); // null for non-admins
   cards.push(buildCurrencyCard());
   cards.push(buildBusinessCard());
-  cards.push(buildStrSettingsCard());
+  cards.push(...buildStrSettingsCards());
   cards.push(buildServicesCard());
   cards.push(buildReservationExpenseRulesCard());
   // Destructive / data-exfiltrating tools (bulk file deletes, debug export,
@@ -1725,39 +1725,36 @@ function buildBusinessCard() {
   return card;
 }
 
-function buildStrSettingsCard() {
-  const card = el('div', { class: 'card mb-16' });
+// One card per topic, each collapsible like the cards on the other tabs. They
+// share one set of saved settings, so every card's Save stores all of them.
+function buildStrSettingsCards() {
   const af = state.db.settings?.airbnb || {};
 
-  const chevron = el('span', { class: 'card-toggle-chevron' }, '▶');
-  const header = el('div', { class: 'card-header card-header--toggle' },
-    el('div', {}, el('div', { class: 'card-title' }, 'STR / Airbnb (guest price estimate)')),
-    el('div', { style: 'display:flex;align-items:center;gap:8px' }, chevron)
-  );
-  card.appendChild(header);
+  const section = (key, title, desc) => {
+    const card = el('div', { class: 'card mb-16' });
+    const chevron = el('span', { class: 'card-toggle-chevron' }, '▶');
+    const header = el('div', { class: 'card-header card-header--toggle' },
+      el('div', {}, el('div', { class: 'card-title' }, title), el('div', { class: 'card-subtitle' }, desc)),
+      el('div', { style: 'display:flex;align-items:center;gap:8px' }, chevron));
+    const body = el('div', { class: 'card-collapsible-body', style: 'display:none' });
+    card.appendChild(header);
+    card.appendChild(body);
+    wireCollapsible(key, header, body, chevron);
+    return { card, body };
+  };
+  const fees     = section('str-fees', 'Airbnb fees', 'What Airbnb takes from you and adds for the guest, and the cleaning fee.');
+  const pricing  = section('str-pricing', 'Pricing & strategy', 'How STR Daily Rates turns past prices into suggested rates.');
+  const special  = section('str-special', 'Special dates & gap nights', 'Day-by-day adjustments to the suggested rate.');
+  const website  = section('str-website', 'Website', 'What the public website shows.');
+  const calendar = section('str-calendar', 'Calendar', 'Airbnb calendar sync.');
+  const all = [fees, pricing, special, website, calendar];
+  const secFees = fees.body, secPricing = pricing.body, secSpecial = special.body, secWebsite = website.body, secCal = calendar.body;
 
-  const body = el('div', { class: 'card-collapsible-body', style: 'display:none' });
-  card.appendChild(body);
-
-  wireCollapsible('str-airbnb', header, body, chevron);
-
-  // Layout only: the fields are grouped into headed sections; every input,
-  // its validation and the saved keys are unchanged (one Save for them all).
-  const section = (title, desc) => el('section', { class: 'settings-section' },
-    el('h3', { class: 'settings-section-title' }, title),
-    desc ? el('div', { class: 'settings-section-desc' }, desc) : null);
-  const secFees    = section('Airbnb fees', 'What Airbnb takes from you and adds for the guest, and the cleaning fee.');
-  const secPricing = section('Pricing & strategy', 'How STR Daily Rates turns past prices into suggested rates.');
-  const secSpecial = section('Special dates & gap nights', 'Day-by-day adjustments to the suggested rate.');
-  const secWebsite = section('Website', 'What the public website shows.');
-  const secCal     = section('Calendar', 'Airbnb calendar sync.');
-
-  body.appendChild(el('div', { class: 'settings-section-intro' },
+  secFees.appendChild(el('div', { class: 'settings-section-intro' },
     'Since 13 Oct 2026 Airbnb takes one host-only fee (15.5% + VAT) out of your price and adds no guest fee; ' +
     'reservations booked before that keep the old split fee (3% + VAT for you, the guest fee below on top for the guest). ' +
-    'STR Daily Rates recommends the Airbnb daily rate to set: old bookings count at what their guests paid (× 1 + guest fee), ' +
+    'STR Daily Rates recommends the Airbnb daily rate to set: old bookings are converted as chosen under "Old-fee prices should keep", ' +
     'so both kinds blend on one scale. The website price is that rate minus your discount.'));
-  [secFees, secPricing, secSpecial, secWebsite, secCal].forEach(x => body.appendChild(x));
 
   const modelS = select([{ value: 'host_only', label: 'Host-only fee (from 13 Oct 2026)' }, { value: 'split', label: 'Old split fee (host + guest fee)' }],
     af.feeModel === 'split' ? 'split' : 'host_only');
@@ -1889,7 +1886,7 @@ function buildStrSettingsCard() {
   secCal.appendChild(formRow('Calendar proxy (optional)', proxyI,
     'Not needed: Airbnb calendars are fetched by the GitHub calendar sync (STR Daily Rates). If you also run your own proxy (a free Cloudflare Worker — docs/ical-proxy.md), this browser fetches through it too. Public proxies are never used.'));
 
-  const save = button('Save', { variant: 'primary', onClick: () => {
+  const save = () => {
     const fee = parseFloat(feeI.value);
     const tax = parseFloat(taxI.value);
     const clean = parseFloat(cleanI.value);
@@ -1949,9 +1946,9 @@ function buildStrSettingsCard() {
     };
     markDirty();
     toast('Saved', 'success');
-  }});
-  body.appendChild(el('div', { class: 'settings-save-bar' }, save));
-  return card;
+  };
+  for (const c of all) c.body.appendChild(el('div', { class: 'settings-save-bar' }, button('Save', { variant: 'primary', onClick: save })));
+  return all.map(c => c.card);
 }
 
 function buildServicesCard() {

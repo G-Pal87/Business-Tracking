@@ -36,6 +36,13 @@ test('a thin last year is filled in from the year before, each grown to the targ
 });
 
 test('nights booked in the target month take over', () => {
-  near(rateOf(m.selectPools([pool(0, 5, 150), pool(1, 20, 100)], 5)), 150);
-  near(rateOf(m.selectPools([pool(0, 2, 150), pool(1, 20, 100)], 0)), (2 * 150 + 3 * 100) / 5);
+  near(rateOf(m.selectPools([pool(0, 15, 150), pool(1, 20, 100)], 5)), 150);
+  near(rateOf(m.selectPools([pool(0, 4, 150), pool(1, 20, 100)], 0)), (4 * 150 + 11 * 100) / 15);
+});
+
+test('money taken back is netted off the booking, fee included', () => {
+  const net = m.netOfDeductions({ amount: 964, airbnbGrossEarnings: 1000, airbnbServiceFee: 36, airbnbCleaningFee: 60 },
+    [{ amount: -482, airbnbGrossEarnings: -500, airbnbServiceFee: 18 }]);
+  assert.equal(net.amount, 482); assert.equal(net.airbnbGrossEarnings, 500);
+  assert.equal(net.airbnbServiceFee, 18); assert.equal(net.airbnbCleaningFee, 60);
 });

@@ -49,8 +49,11 @@ today's host-only terms — what the guest pays per night.
   years, at least 3 comparable months, kept between 0% and 8%). A property's own
   **Growth %** (STR Daily Rates) beats a non-zero global one (Settings), which
   beats the measured one.
-- **Nights already booked** in the target month are used alone once there are 5;
-  fewer are blended with the base.
+- **Nights already booked** in the target month count n/15, the base the rest;
+  from 15 they are used alone.
+- **Deductions** (adjustment rows) are netted off their booking. A deducted stay
+  that other reservations now overlap was cut short, and isn't learnt from.
+- Every proposed rate says whether a growth uplift is included.
 - Last-minute bookings and stays of 28+ nights count half.
 
 - **Confirmed monthly targets** are the weekday Airbnb rate (weekends get the

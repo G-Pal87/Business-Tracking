@@ -8,7 +8,7 @@ import { fetchICal, parseICal, mergeBlocksChecked, isOwnerBlockSummary } from '.
 import { publishSnapshotBranch, fetchBranchFileText, dispatchRepoEvent } from '../core/github.js';
 import { AIRBNB_CLEANING_FEE } from '../core/config.js';
 import { feeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, weekendFactor, isWeekendNight, leadDays, isLastMinute, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
-import { growthFor, selectPools, OWN_YEAR_NIGHTS, LONG_STAY_NIGHTS, LONG_STAY_WEIGHT } from '../core/pricing-model.js';
+import { growthFor, selectPools, netOfDeductions, OWN_YEAR_NIGHTS, LONG_STAY_NIGHTS, LONG_STAY_WEIGHT } from '../core/pricing-model.js';
 import { openPaymentForm } from './payments.js';
 import { todayYmd, addDaysYmd, addMonthsYmd } from '../core/dates.js';
 import { strategySettings, resolveStrategy, strategyEffect, STRATEGY_LABEL, STRATEGIES, SOURCE_LABEL, gapRunLength, specialDateFor, clampRate, GAP_DEFAULTS } from '../core/pricing-strategy.js';
@@ -181,9 +181,26 @@ function buildHistoricNightMap(propertyId) {
   // whichever happened to load later from storage.
   bookings.sort((a, b) => (a.source === 'airbnb' ? 1 : 0) - (b.source === 'airbnb' ? 1 : 0));
 
+  // Money taken back after booking sits in separate adjustment rows (negative,
+  // same confirmation code). A stay other reservations now overlap was cut short
+  // and rebooked: its real nights are unknown, so it isn't learnt from (and goes
+  // first, so the new bookings win those nights).
+  const deductions = new Map();
+  for (const p of paymentsOfProperty(propertyId)) {
+    if (!p.confirmationCode || !(p.amount < 0) || p.status === 'materialized' || isReservationNight(p)) continue;
+    (deductions.get(p.confirmationCode) || deductions.set(p.confirmationCode, []).get(p.confirmationCode)).push(p);
+  }
+  const cutShort = new Set(bookings.filter(b => deductions.has(b.confirmationCode) &&
+    bookings.some(o => o.confirmationCode !== b.confirmationCode && o.source === 'airbnb' && staysOverlap(b._ci, b._co, o._ci, o._co))));
+  bookings.sort((a, b) => (cutShort.has(b) ? 1 : 0) - (cutShort.has(a) ? 1 : 0));
+
   const fs = feeSettings(state.db.settings?.airbnb);
-  for (const p of bookings) {
-    const ci = p._ci, co = p._co;
+  for (const booking of bookings) {
+    const ci = booking._ci, co = booking._co;
+    const taken = deductions.get(booking.confirmationCode);
+    let p = taken ? netOfDeductions(booking, taken) : booking;
+    const refunded = taken && !(airbnbRatePerNight(p, Math.max(1, Math.round((parseYMD(co) - parseYMD(ci)) / 86400000)), fs) > 0);
+    if (refunded) p = booking;   // nothing left: still a booked night, but no price to learn
     const nights = Math.max(0, Math.round((parseYMD(co) - parseYMD(ci)) / 86400000)) || p.airbnbNights;
     // The booking's AIRBNB DAILY RATE in today's host-only terms, excl.
     // cleaning (js/core/airbnb-fees.js): old split-fee bookings × (1 + guest
@@ -204,7 +221,7 @@ function buildHistoricNightMap(propertyId) {
     // down), and count last-minute ones — often priced down to fill the
     // night — at reduced weight.
     const lead = leadDays(p.airbnbBookingDate, ci);
-    const learnW = feeModel ? (isLastMinute(lead) ? LAST_MINUTE_WEIGHT : 1) * (nights >= LONG_STAY_NIGHTS ? LONG_STAY_WEIGHT : 1) : 0;
+    const learnW = feeModel && !refunded && !cutShort.has(booking) ? (isLastMinute(lead) ? LAST_MINUTE_WEIGHT : 1) * (nights >= LONG_STAY_NIGHTS ? LONG_STAY_WEIGHT : 1) : 0;
     const guest = p.guestName || (p.notes || '').split(' · ')[0] || '';
     for (const cur of nightsOf(ci, co)) {
       map.set(cur, {
@@ -613,6 +630,13 @@ function computeRecommendedADR(propertyId, month1, histMap = historicNightMap(pr
   const y = year || Number(todayStr().slice(0, 4));
   const s = buildSuggester(histMap, byId('properties', propertyId))(`${y}-${String(month1).padStart(2, '0')}-15`);
   return s ? Math.round(s.weekdayRate) : null;
+}
+
+// Says whether a proposed rate includes a yearly growth uplift, and why.
+function growthText(pct, growth) {
+  if (!pct) return 'no growth uplift';
+  const why = growth?.source === 'measured' ? `measured over ${growth.months} months` : growth?.source === 'property' ? 'set for this property' : 'from Settings';
+  return `includes ${pct > 0 ? '+' : ''}${pct}% yearly growth on past years (${why})`;
 }
 
 // How much lower last-minute Airbnb bookings (booked < LAST_MINUTE_DAYS days
@@ -1340,12 +1364,12 @@ function build() {
   }});
   // Quick switch for the selected property's prices on the public website
   // (same `showPricesOnSite` flag as the property form). The global switch in
-  // Settings → STR / Airbnb overrides it — shown here when active.
+  // Settings → Short-term rentals overrides it — shown here when active.
   const sitePriceBtn = button('', { variant: 'sm', onClick: async () => {
     const prop = byId('properties', _propId);
     if (!prop) return;
     if (state.db.settings?.airbnb?.hideAllSitePrices === true) {
-      toast('All website prices are hidden in Settings → STR / Airbnb — turn that off first to show prices for individual properties.', 'info', 7000);
+      toast('All website prices are hidden in Settings → Short-term rentals — turn that off first to show prices for individual properties.', 'info', 7000);
       return;
     }
     const show = prop.showPricesOnSite === false;
@@ -1363,7 +1387,7 @@ function build() {
     const allHidden = state.db.settings?.airbnb?.hideAllSitePrices === true;
     const visible = prop ? sitePricesVisible(prop) : true;
     sitePriceBtn.textContent = allHidden ? 'Website prices: hidden (all)' : `Website prices: ${visible ? 'shown' : 'hidden'}`;
-    sitePriceBtn.title = allHidden ? 'Hidden for every property in Settings → STR / Airbnb' : 'Click to show/hide this property\'s prices on the public website';
+    sitePriceBtn.title = allHidden ? 'Hidden for every property in Settings → Short-term rentals' : 'Click to show/hide this property\'s prices on the public website';
   };
   syncSitePriceBtn();
   propSel.addEventListener('change', syncSitePriceBtn);
@@ -1520,13 +1544,13 @@ function renderKpis(row, { histMap, suggest, blocked, year, month1, ccy, propert
   const confirmed = propertyId ? getConfirmedTarget(propertyId, anchor) : null;
 
   // Booked vs open nights within the displayed month.
-  let booked = 0, suggSum = 0, suggN = 0;
+  let booked = 0, suggSum = 0, suggN = 0, growthPct = 0, growth = null;
   for (let d = 1; d <= dim; d++) {
     const date = `${year}-${mo}-${String(d).padStart(2, '0')}`;
     const isBooked = histMap.has(date) || blocked.has(date);
     if (isBooked) { booked++; continue; }
     const s = suggest(date);
-    if (s) { suggSum += s.rate; suggN++; }
+    if (s) { suggSum += s.rate; suggN++; growthPct = s.growthPct; growth = s.growth; }
   }
   const avgSugg = suggN ? suggSum / suggN : null;
   const occ = Math.round((booked / dim) * 100);
@@ -1547,8 +1571,8 @@ function renderKpis(row, { histMap, suggest, blocked, year, month1, ccy, propert
 
   row.appendChild(card('Airbnb Daily Rate', money(avgNet), `${MONTHS[month1 - 1]}, all years · ${netRates.length} night(s) · excl. cleaning`));
   row.appendChild(confirmed
-    ? card('Confirmed Target', money(confirmed.targetADR), `set in Airbnb (weekday)${fs.weekendUpliftPct ? ` · Fri/Sat +${fs.weekendUpliftPct}%` : ''}`, 'success')
-    : card('Suggested Rate', money(avgSugg), avgSugg != null ? 'set in Airbnb · average of open nights' : 'no open nights to price'));
+    ? card('Confirmed Target', money(confirmed.targetADR), `your own price (weekday), no growth added${fs.weekendUpliftPct ? ` · Fri/Sat +${fs.weekendUpliftPct}%` : ''}`, 'success')
+    : card('Suggested Rate', money(avgSugg), avgSugg != null ? `average of open nights · ${growthText(growthPct, growth)}` : 'no open nights to price'));
   row.appendChild(card('You Receive', money(rateBase != null ? payoutForRate(rateBase, fs) : null), `per night after Airbnb's ${fs.hostOnly ? fs.hostFeePct : fs.splitHostFeePct}% fee`));
   row.appendChild(card('Website Price', money(rateBase != null ? rateBase * (1 - disc / 100) : null),
     rateBase == null ? '—' : disc ? `${disc}% cheaper than Airbnb${confirmed?.discountPct == null ? ' (global)' : ''}` : 'no discount set — same as Airbnb', disc ? 'success' : ''));
@@ -1894,7 +1918,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
         splitN ? (fs.feeProtect === 'guest' ? `Old-fee bookings at what their guests paid (+${fs.guestFeePct}% guest fee${fs.cleaningStrategy === 'keep' ? ', cleaning fee unchanged' : ''})` : 'Old-fee bookings raised so you receive the same') : '',
         lmN ? `${nightsTxt(lmN)} booked last-minute count half` : '',
         s.weekendUpliftPct ? `Weekend +${s.weekendUpliftPct}%` : '',
-        s.growthPct ? `Past years +${s.growthPct}%/yr${s.growth?.source === 'measured' ? ` (measured over ${s.growth.months} months)` : ''}` : ''
+        growthText(s.growthPct, s.growth)
       ].filter(Boolean);
       const confColor = s.confidence === 'high' ? '#10b981' : s.confidence === 'medium' ? '#f59e0b' : '#ef4444';
       const disc = target?.discountPct != null ? target.discountPct : (state.db.settings?.airbnb?.globalDiscountPct || 0);
@@ -2354,6 +2378,9 @@ function renderADRTargetForm({ propertyId, anchor, recommendedADR, confirmed, cc
     const recRow = el('div', { style: 'font-size:13px;margin-bottom:12px' });
     recRow.appendChild(el('span', { style: 'color:var(--text-muted)' }, 'Recommended: '));
     recRow.appendChild(el('strong', {}, fmt(recommendedADR)));
+    const [ry, rm] = anchor.split('-');
+    const rs = buildSuggester(historicNightMap(propertyId), byId('properties', propertyId))(`${ry}-${rm}-15`);
+    if (rs) recRow.appendChild(el('span', { style: 'font-size:11px;font-weight:600;margin-left:6px' }, growthText(rs.growthPct, rs.growth)));
     recRow.appendChild(el('span', { style: 'font-size:11px;color:var(--text-muted);margin-left:6px' }, `(weekday Airbnb daily rate excl. cleaning — ${MONTHS[mo1 - 1]} last year's Airbnb bookings plus yearly growth, old-fee ones adjusted)`));
     wrap.appendChild(recRow);
   } else {

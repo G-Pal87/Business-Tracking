@@ -214,7 +214,7 @@ function looksLikeICal(body) {
 // regardless of this try/catch — that's normal). Airbnb calendar links carry
 // an access token, so third-party proxies only see it when there is no
 // alternative or the user explicitly allowed it:
-//   - with a private proxy configured (Settings → STR / Airbnb, see
+//   - with a private proxy configured (Settings → Short-term rentals, see
 //     docs/ical-proxy.md) the link is sent there, in a POST body, and ONLY
 //     there — unless public proxies are explicitly allowed
 //     (icalPublicFallback === true), in which case they are a fallback
@@ -237,7 +237,7 @@ export async function fetchICal(url) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url })
   });
-  if (!res.ok) throw new Error(`Calendar proxy returned ${res.status} — check the proxy URL in Settings → STR / Airbnb`);
+  if (!res.ok) throw new Error(`Calendar proxy returned ${res.status} — check the proxy URL in Settings → Short-term rentals`);
   const body = await res.text();
   if (!looksLikeICal(body)) throw new Error('Calendar proxy did not return a calendar');
   return body;

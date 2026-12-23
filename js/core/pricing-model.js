@@ -3,12 +3,24 @@
 // Pure functions; rates are weekday-equivalent Airbnb daily rates.
 
 export const MIN_BASE_NIGHTS = 15;     // older years are added until the baseline has this many
-export const OWN_YEAR_NIGHTS = 5;      // this many nights already booked in the month stand alone
+export const OWN_YEAR_NIGHTS = 15;     // booked nights in the month count n/15; from 15 they stand alone
 export const GROWTH_MIN_PCT = 0, GROWTH_MAX_PCT = 8;
 export const GROWTH_MIN_MONTHS = 3;    // comparable months needed to measure growth
 export const GROWTH_MIN_NIGHTS = 7;    // nights a month needs on both sides to be compared
 export const LONG_STAY_NIGHTS = 28;    // discounted long stays…
 export const LONG_STAY_WEIGHT = 0.5;   // …count half
+
+// A booking with the money later taken back (adjustment rows, negative) netted
+// off: what was really paid for the stay.
+export function netOfDeductions(p, deductions) {
+  const sum = k => deductions.reduce((s, d) => s + (Number(d[k]) || 0), 0);
+  const net = { ...p, amount: Number(p.amount) + sum('amount') };
+  if (p.airbnbGrossEarnings != null)
+    net.airbnbGrossEarnings = Number(p.airbnbGrossEarnings) + deductions.reduce((s, d) => s + Number(d.airbnbGrossEarnings ?? d.amount), 0);
+  if (p.airbnbServiceFee != null)   // the fee returned with a refund comes off too
+    net.airbnbServiceFee = Math.abs(Number(p.airbnbServiceFee)) - Math.abs(sum('airbnbServiceFee'));
+  return net;
+}
 
 const count = arr => arr.reduce((s, e) => s + e.w, 0);
 const mean = arr => arr.reduce((s, e) => s + e.base * e.w, 0) / count(arr);
