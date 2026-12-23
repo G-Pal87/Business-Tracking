@@ -21,6 +21,8 @@ const WEEKDAYS = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
 // Persisted view selection across refreshes/navigation.
 let _propId  = null;
 let _anchor  = null; // "YYYY-MM" of the month being displayed
+let _view    = 'prices';   // 'prices' | 'calendar' | 'insights'
+let _drawerOpen = false;   // the property settings drawer
 
 // Track in-flight iCal refreshes so concurrent renders don't spawn duplicate fetches.
 const _icalRefreshing = new Set();
@@ -830,6 +832,12 @@ export function countUnresolvedGapNights() {
 // income is still missing from the books. Expanded state is kept per property
 // for the session.
 const _gapShowResolved = new Set();
+const gapSummary = (pastRes, closedN, upcomingRes) => [
+  pastRes && `${pastRes} past stay(s) with no payment`,
+  closedN && `${closedN} closed range(s) without a reason`,
+  upcomingRes && `${upcomingRes} upcoming reservation(s) not imported yet`
+].filter(Boolean).join(' · ');
+
 function renderGapBanner(container, propertyId, onRerender) {
   container.innerHTML = '';
   const gaps = findCalendarPaymentGaps(propertyId);
@@ -888,6 +896,13 @@ function renderGapBanner(container, propertyId, onRerender) {
   const urgent = pastRes + closedN;
   const expanded = gapBannerExpanded();
   const color = urgent ? '#ef4444' : '#f59e0b';
+  if (!expanded) {
+    container.appendChild(el('button', { type: 'button', class: 'str-check', title: gapSummary(pastRes, closedN, upcomingRes),
+      onClick: () => { setGapBannerExpanded(true); renderGapBanner(container, propertyId, onRerender); } },
+      el('span', { style: `color:${color}` }, urgent ? '⚠ ' : '● '),
+      `${unresolvedCount} thing${unresolvedCount !== 1 ? 's' : ''} to check`));
+    return;
+  }
   const card  = el('div', { class: 'card', style: `margin-bottom:16px;border-left:3px solid ${color}` });
   const inner = el('div', { style: 'padding:10px 16px' });
   const parts = [
@@ -1317,7 +1332,7 @@ function showFeedUrls({ base, manifest }) {
 
 // ── Main view ─────────────────────────────────────────────────────────────────
 function build() {
-  const wrap = el('div', { class: 'view active' });
+  const wrap = el('div', { class: 'view active str-page' });
 
   const stProps = listActive('properties').filter(p => p.type === 'short_term');
   if (stProps.length === 0) {
@@ -1328,10 +1343,12 @@ function build() {
   if (!_propId || !stProps.some(p => p.id === _propId)) _propId = stProps[0].id;
   if (!_anchor) _anchor = thisMonth();
 
-  // ── Controls bar ──
-  const bar = el('div', { class: 'flex gap-8 mb-16', style: 'align-items:center;flex-wrap:wrap' });
+  // ── Header ──
+  const head = el('div', { class: 'str-head' });
+  const bar = el('div', { class: 'card str-drawer', id: 'str-drawer' });   // property settings
+  const field = (label, control, title) => el('label', { class: 'str-field', title: title || '' }, label, control);
   const propSel = select(stProps.map(p => ({ value: p.id, label: p.name })), _propId);
-  propSel.style.maxWidth = '240px';
+  propSel.setAttribute('aria-label', 'Property');
   propSel.onchange = () => { _propId = propSel.value; rerender(); };
 
   const prevBtn  = button('‹', { variant: 'sm ghost' });
@@ -1341,14 +1358,11 @@ function build() {
   nextBtn.onclick = () => { _anchor = shiftMonth(_anchor, +1); rerender(); };
   const todayBtn = button('Today', { variant: 'sm ghost', onClick: () => { _anchor = thisMonth(); rerender(); } });
 
-  bar.appendChild(el('span', { style: 'font-size:13px;color:var(--text-muted)' }, 'Property:'));
-  bar.appendChild(propSel);
-  bar.appendChild(el('div', { style: 'width:8px' }));
-  bar.appendChild(prevBtn);
-  bar.appendChild(monthLbl);
-  bar.appendChild(nextBtn);
-  bar.appendChild(todayBtn);
-  bar.appendChild(el('div', { class: 'flex-1' }));
+  const monthNav = el('div', { class: 'str-month' });
+  const monthInfo = el('span', { class: 'muted' });
+  prevBtn.setAttribute('aria-label', 'Previous month');
+  nextBtn.setAttribute('aria-label', 'Next month');
+  monthNav.append(prevBtn, monthLbl, nextBtn, todayBtn, monthInfo);
   const publishBtn = button('Publish Rates Feed', { onClick: async () => {
     const ok = await confirmDialog(
       `Publish daily-rate feeds for all short-term properties to GitHub (branch "${FEED_BRANCH}", which only ever keeps the current files)? These JSON files are read by the Short-Term-Rentals repo.`,
@@ -1398,12 +1412,11 @@ function build() {
   propSel.addEventListener('change', syncSitePriceBtn);
   // Per-property pricing strategy (empty = the global one; a month can override it).
   const stratSel = select([], '');
-  stratSel.style.maxWidth = '210px';
   stratSel.title = 'Pricing strategy for this property — a month can override it in the ADR target box below; empty uses Settings → Airbnb';
   const syncStratSel = () => {
     const g = strategySettings(state.db.settings?.airbnb).strategy;
     stratSel.innerHTML = '';
-    for (const [v, l] of [['', `Strategy: global (${STRATEGY_LABEL[g]})`], ...STRATEGIES.map(k => [k, `Strategy: ${STRATEGY_LABEL[k]}`])])
+    for (const [v, l] of [['', `Same as all (${STRATEGY_LABEL[g]})`], ...STRATEGIES.map(k => [k, STRATEGY_LABEL[k]])])
       stratSel.appendChild(el('option', { value: v }, l));
     stratSel.value = byId('properties', _propId)?.pricingStrategy || '';
   };
@@ -1418,12 +1431,12 @@ function build() {
   propSel.addEventListener('change', syncStratSel);
   bar.appendChild(strategySettings(state.db.settings?.airbnb).fixed
     ? el('span', { style: 'font-size:12px;color:var(--text-muted)', title: 'Change in Settings → Short-term rentals → Pricing & strategy' }, 'Fixed prices: dynamic pricing is off')
-    : stratSel);
+    : field('Strategy', stratSel));
   // Per-property price limits: suggestions never go below / above these.
-  const limitI = ph => input({ type: 'number', min: '0', step: '1', placeholder: ph, style: 'width:64px' });
+  const limitI = ph => input({ type: 'number', min: '0', step: '1', placeholder: ph });
   const minI = limitI('min'), maxI = limitI('max');
-  const limits = el('label', { style: 'display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted)', title: 'Suggested rates for this property stay within these (confirmed targets are used as set). Empty = no limit.' },
-    'Limits', minI, '–', maxI);
+  const limits = [field('Minimum price', minI, 'Suggestions never go below this. Empty = no limit.'),
+    field('Maximum price', maxI, 'Suggestions never go above this. Empty = no limit.')];
   const syncLimits = () => {
     const p = byId('properties', _propId);
     minI.value = p?.minRate > 0 ? String(p.minRate) : '';
@@ -1445,9 +1458,9 @@ function build() {
   minI.onchange = saveLimits; maxI.onchange = saveLimits;
   syncLimits();
   propSel.addEventListener('change', syncLimits);
-  bar.appendChild(limits);
+  bar.append(...limits);
   // Per-property yearly growth; empty = measured from its own history.
-  const growI = input({ type: 'number', min: '-50', max: '100', step: '0.5', placeholder: 'auto', style: 'width:64px' });
+  const growI = input({ type: 'number', min: '-50', max: '100', step: '0.5', placeholder: 'auto' });
   const syncGrowth = () => {
     const p = byId('properties', _propId);
     growI.value = p?.growthPct != null ? String(p.growthPct) : '';
@@ -1465,7 +1478,7 @@ function build() {
   syncGrowth();
   propSel.addEventListener('change', syncGrowth);
   // Per-property Fri/Sat uplift; empty = the one in Settings.
-  const wkndI = input({ type: 'number', min: '0', max: '100', step: '1', style: 'width:64px' });
+  const wkndI = input({ type: 'number', min: '0', max: '100', step: '1' });
   const syncWeekend = () => {
     const p = byId('properties', _propId);
     wkndI.placeholder = String(feeSettings(state.db.settings?.airbnb).weekendUpliftPct);
@@ -1483,25 +1496,49 @@ function build() {
   };
   syncWeekend();
   propSel.addEventListener('change', syncWeekend);
-  bar.appendChild(el('label', { style: 'display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted)', title: 'Added on Friday and Saturday nights for this property. Empty = the figure in Settings.' }, 'Weekend %', wkndI));
-  bar.appendChild(el('label', { style: 'display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted)', title: "How much last year's prices are raised per year. Empty = measured from this property's history (0–8%)." }, 'Growth %', growI));
+  bar.appendChild(field('Weekend %', wkndI, 'Added on Friday and Saturday nights for this property. Empty = the figure in Settings.'));
+  bar.appendChild(field('Yearly growth %', growI, "How much last year's prices are raised per year. Empty = measured from this property's history."));
   bar.appendChild(sitePriceBtn);
   bar.appendChild(publishBtn);
-  wrap.appendChild(bar);
+  bar.hidden = !_drawerOpen;
+  const drawerBtn = button('⚙ Property settings', { variant: 'sm ghost', onClick: () => {
+    _drawerOpen = !_drawerOpen;
+    bar.hidden = !_drawerOpen;
+    drawerBtn.setAttribute('aria-expanded', String(_drawerOpen));
+  } });
+  drawerBtn.setAttribute('aria-controls', 'str-drawer');
+  drawerBtn.setAttribute('aria-expanded', String(_drawerOpen));
+
+  const views = el('div', { class: 'str-views', role: 'tablist', 'aria-label': 'View' });
+  const viewBtns = {}, panels = {};
+  const showView = id => {
+    _view = id;
+    for (const k of Object.keys(panels)) {
+      panels[k].hidden = k !== id;
+      viewBtns[k].setAttribute('aria-selected', String(k === id));
+    }
+    monthNav.hidden = id === 'prices';
+  };
+  for (const [id, label] of [['prices', 'Prices'], ['calendar', 'Calendar'], ['insights', 'Insights']]) {
+    viewBtns[id] = el('button', { type: 'button', role: 'tab', onClick: () => showView(id) }, label);
+    views.appendChild(viewBtns[id]);
+    panels[id] = el('div', { role: 'tabpanel', 'aria-label': label });
+  }
+  head.append(propSel, views, el('div', { class: 'flex-1' }), drawerBtn);
 
   const gapBanner  = el('div', {});
-  const kpiRow     = el('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:16px' });
+  const listEl     = el('div', {});
+  const kpiRow     = el('div', { class: 'str-kpis' });
+  const moreKpis   = el('div', { class: 'str-kpis' });
   const calCard    = el('div', { class: 'card' });
-  const analysisEl = el('div', {});
+  const targetEl   = el('div', {});
+  const chartsEl   = el('div', {});
   const syncBanner = el('div', {});
-  wrap.appendChild(syncBanner);
-  wrap.appendChild(guestFeeReminder());
-  wrap.appendChild(gapBanner);
-  const listEl = el('div', {});
-  wrap.appendChild(listEl);
-  wrap.appendChild(kpiRow);
-  wrap.appendChild(calCard);
-  wrap.appendChild(analysisEl);
+  panels.prices.append(listEl);
+  panels.calendar.append(kpiRow, calCard, targetEl);
+  panels.insights.append(moreKpis, chartsEl);
+  wrap.append(head, bar, syncBanner, guestFeeReminder(), gapBanner, monthNav, panels.prices, panels.calendar, panels.insights);
+  showView(_view);
 
   function rerender() {
     propSel.value = _propId;
@@ -1531,11 +1568,11 @@ function build() {
 
     renderGapBanner(gapBanner, _propId, rerender);
     renderAirbnbList(listEl, { propertyId: _propId, suggest, ccy, onRerender: rerender, onMonth: ym => {
-      _anchor = ym; rerender(); calCard.scrollIntoView({ block: 'start' });
+      _anchor = ym; showView('calendar'); rerender();
     } });
-    renderKpis(kpiRow, { histMap, suggest, blocked, year, month1, ccy, propertyId: _propId });
+    monthInfo.textContent = renderKpis(kpiRow, moreKpis, { histMap, suggest, blocked, year, month1, ccy, propertyId: _propId });
     renderCalendar(calCard, { histMap, suggest, blocked, blockInfo, year, month1, ccy, minR, maxR, propertyId: _propId, onAutoRefresh: rerender });
-    renderAnalysis(analysisEl, { propertyId: _propId, year, month1, ccy, onRerender: rerender });
+    renderAnalysis(chartsEl, targetEl, { propertyId: _propId, year, month1, ccy, onRerender: rerender });
   }
 
   rerender();
@@ -1563,7 +1600,7 @@ function shiftMonth(anchor, delta) {
 // ── Enter into Airbnb ─────────────────────────────────────────────────────────
 // The next 12 months as the prices to type into Airbnb. What was typed is
 // remembered on the property, so a later change in the suggestion shows up.
-let _listOpen = true;
+let _listAll = false;
 function renderAirbnbList(host, { propertyId, suggest, ccy, onRerender, onMonth }) {
   host.innerHTML = '';
   const fs = feesFor(propertyId);
@@ -1596,41 +1633,46 @@ function renderAirbnbList(host, { propertyId, suggest, ccy, onRerender, onMonth 
   const day = d => `${Number(d.slice(8))} ${MONTHS[Number(d.slice(5, 7)) - 1].slice(0, 3)}`;
   const line = 'display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px';
 
-  // Flex, not grid: on narrow screens the stylesheet stacks every grid.
-  const COL = { dates: 'flex:1 1 150px', price: 'flex:0 0 56px', status: 'flex:1 1 130px' };
-  const cell = (w, child) => el('div', { style: `${w};min-width:0` }, child);
+  const months = rows.filter(r => r.type === 'month').map(r => r.ym);
+  const soon = new Set(months.slice(0, 3));
+  const shown = _listAll ? rows : rows.filter(r => soon.has(r.ym));
 
-  const box = el('details', { class: 'card mb-16', style: 'padding:12px 16px' });
-  box.open = _listOpen;
-  box.addEventListener('toggle', () => { _listOpen = box.open; });
-  box.appendChild(el('summary', { style: 'cursor:pointer;font-weight:700' },
-    `Enter into Airbnb — ${left ? `${left} to do` : 'all entered'}`));
-  box.appendChild(el('div', { class: 'fx-hint', style: 'margin:6px 0' },
+  // Flex rows, not a grid: on narrow screens the stylesheet stacks every grid.
+  const box = el('div', { class: 'card str-list' });
+  box.appendChild(el('div', { class: 'str-list-head' },
+    el('h3', {}, 'Enter into Airbnb'),
+    el('span', { class: left ? 'muted' : 'str-done' }, left ? `${left} to do` : '✓ All entered')));
+  box.appendChild(el('div', { class: 'fx-hint' },
     'Type these into Airbnb\'s calendar, then tick each row. Last-minute and gap-night discounts aren\'t included.'));
-  box.appendChild(el('div', { style: `${line};color:var(--text-muted);font-size:11px` },
-    cell(COL.dates, 'Dates'), cell(COL.price, 'Sun–Thu'), cell(COL.price, 'Fri/Sat'), cell(COL.status, 'Status')));
-  for (const r of rows) {
+  box.appendChild(el('div', { class: 'str-row str-cols' },
+    el('div', { class: 'str-dates' }, 'Dates'), el('div', { class: 'str-price' }, 'Sun–Thu'),
+    el('div', { class: 'str-price' }, 'Fri/Sat'), el('div', { class: 'str-status' }, 'Status')));
+  for (const r of shown) {
     const was = entered[r.key];
     const status = rowStatus(r, was);
     const own = r.type === 'month' && targetOf(r.ym);
     const mon = `${MONTHS[Number(r.ym.slice(5, 7)) - 1]} ${r.ym.slice(0, 4)}`;
     const name = r.type === 'month'
-      ? el('button', { type: 'button', class: 'btn sm ghost', style: 'justify-self:start;padding-left:0', title: 'Show this month in the calendar', onClick: () => onMonth(r.ym) },
-        `${mon}${own ? ' · your price' : ''}`)
-      : el('span', {}, `${r.label} · ${r.from === r.to ? day(r.from) : `${day(r.from)} – ${day(r.to)}`}`);
+      ? el('button', { type: 'button', title: 'Show this month in the calendar', onClick: () => onMonth(r.ym) }, `${mon}${own ? ' · your price' : ''}`)
+      : el('span', {}, `★ ${r.label} · ${r.from === r.to ? day(r.from) : `${day(r.from)} – ${day(r.to)}`}`);
     const mark = () => save(r.key, { wd: r.wd, we: r.we, at: todayStr() });
-    const action = status === 'none' ? el('span', { class: 'muted' }, 'No history yet')
-      : status === 'todo' ? button('Mark entered', { variant: 'sm', onClick: mark })
-      : status === 'entered' ? el('span', {}, '✓ Entered ', button('Undo', { variant: 'sm ghost', onClick: () => save(r.key, null) }))
-      : el('span', { style: 'color:#f59e0b' }, `Changed, was ${money(was.wd)} / ${money(was.we)} `, button('Mark entered', { variant: 'sm', onClick: mark }));
-    box.appendChild(el('div', { style: line }, cell(COL.dates, name), cell(COL.price, el('strong', {}, money(r.wd))), cell(COL.price, el('strong', {}, money(r.we))), cell(COL.status, action)));
+    const action = status === 'none' ? [el('span', { class: 'muted' }, 'No history yet')]
+      : status === 'todo' ? [button('Mark entered', { variant: 'sm', onClick: mark })]
+      : status === 'entered' ? [el('span', { class: 'str-done' }, '✓ Entered'), button('Undo', { variant: 'sm ghost', onClick: () => save(r.key, null) })]
+      : [el('span', { class: 'str-moved' }, `Was ${money(was.wd)} / ${money(was.we)}`), button('Mark entered', { variant: 'sm primary', onClick: mark })];
+    box.appendChild(el('div', { class: `str-row${status === 'entered' ? ' is-done' : ''}` },
+      el('div', { class: 'str-dates' }, name), el('div', { class: 'str-price' }, money(r.wd)),
+      el('div', { class: 'str-price' }, money(r.we)), el('div', { class: 'str-status' }, ...action)));
   }
+  box.appendChild(el('button', { type: 'button', class: 'str-more', onClick: () => { _listAll = !_listAll; onRerender(); } },
+    _listAll ? 'Show the next 3 months only' : 'Show all 12 months'));
   host.appendChild(box);
 }
 
 // ── KPI cards ─────────────────────────────────────────────────────────────────
-function renderKpis(row, { histMap, suggest, blocked, year, month1, ccy, propertyId }) {
+function renderKpis(row, moreRow, { histMap, suggest, blocked, year, month1, ccy, propertyId }) {
   row.innerHTML = '';
+  moreRow.innerHTML = '';
   const mo = String(month1).padStart(2, '0');
   const dim = daysInMonth(year, month1);
 
@@ -1669,17 +1711,18 @@ function renderKpis(row, { histMap, suggest, blocked, year, month1, ccy, propert
   const pace = propertyId ? monthPace(propertyId, anchor, histMap) : null;
   const lm = lastMinuteDrop(histMap);
 
-  row.appendChild(card('Airbnb Daily Rate', money(avgNet), `${MONTHS[month1 - 1]}, all years · ${netRates.length} night(s) · excl. cleaning`));
+  moreRow.appendChild(card('Average booked rate', money(avgNet), `${MONTHS[month1 - 1]}, all years · ${netRates.length} night(s) · excl. cleaning`));
   row.appendChild(confirmed
     ? card('Confirmed Target', money(confirmed.targetADR), `your own price (weekday), no growth added${fs.weekendUpliftPct ? ` · Fri/Sat +${fs.weekendUpliftPct}%` : ''}`, 'success')
     : card('Suggested Rate', money(avgSugg), avgSugg != null ? `average of open nights · ${growthText(growthPct, growth)}` : 'no open nights to price'));
   row.appendChild(card('You Receive', money(rateBase != null ? payoutForRate(rateBase, fs) : null), `per night after Airbnb's ${fs.hostOnly ? fs.hostFeePct : fs.splitHostFeePct}% fee`));
-  row.appendChild(card('Website Price', money(rateBase != null ? rateBase * (1 - disc / 100) : null),
+  moreRow.appendChild(card('Website Price', money(rateBase != null ? rateBase * (1 - disc / 100) : null),
     rateBase == null ? '—' : disc ? `${disc}% cheaper than Airbnb${confirmed?.discountPct == null ? ' (global)' : ''}` : 'no discount set — same as Airbnb', disc ? 'success' : ''));
-  row.appendChild(card('Occupancy', `${occ}%`,
+  moreRow.appendChild(card('Occupancy', `${occ}%`,
     `${booked} of ${dim} nights booked${pace?.lyOcc != null ? ` · last year by now ${Math.round(pace.lyOcc)}%` : ''}`, occ >= 70 ? 'success' : ''));
-  row.appendChild(card('Last-Minute Bookings', lm ? `${lm.pct > 0 ? '−' : '+'}${Math.abs(lm.pct)}%` : '—',
+  moreRow.appendChild(card('Last-Minute Bookings', lm ? `${lm.pct > 0 ? '−' : '+'}${Math.abs(lm.pct)}%` : '—',
     lm ? `vs booked earlier · booked < ${LAST_MINUTE_DAYS} days ahead · ${lm.nights} night(s)` : `none booked < ${LAST_MINUTE_DAYS} days ahead`));
+  return `${occ}% booked`;
 }
 
 // ── Calendar grid ───────────────────────────────────────────────────────────
@@ -2255,7 +2298,7 @@ async function autoRefreshICal(propertyId, onDone, { force = false } = {}) {
 
 
 // ── ADR Analysis section ──────────────────────────────────────────────────────
-function renderAnalysis(container, { propertyId, year, month1, ccy, onRerender }) {
+function renderAnalysis(container, targetHost, { propertyId, year, month1, ccy, onRerender }) {
   container.innerHTML = '';
   const anchor = `${year}-${String(month1).padStart(2, '0')}`;
   const histMap      = historicNightMap(propertyId); // built once, shared by the three helpers below
@@ -2276,7 +2319,9 @@ function renderAnalysis(container, { propertyId, year, month1, ccy, onRerender }
 
   inner.appendChild(renderTrendChart(monthStats, anchor, confirmed, ccy));
   inner.appendChild(renderInsights({ monthStats, anchor, currentStats, recommendedADR, confirmed, ccy, propertyId }));
-  inner.appendChild(renderADRTargetForm({ propertyId, anchor, recommendedADR, confirmed, ccy, onRerender }));
+  targetHost.innerHTML = '';
+  targetHost.appendChild(el('div', { class: 'card', style: 'margin-top:16px' },
+    renderADRTargetForm({ propertyId, anchor, recommendedADR, confirmed, ccy, onRerender })));
 
   container.appendChild(card);
 }
@@ -2431,7 +2476,7 @@ function renderInsights({ monthStats, anchor, currentStats, recommendedADR, conf
     const adj = confirmed.adjustmentPct ? ` (${confirmed.adjustmentPct > 0 ? '+' : ''}${confirmed.adjustmentPct}% adjustment)` : '';
     insights.push({ text: `Confirmed target for ${MONTHS[mo1 - 1]} ${yr}: ${fmt(confirmed.targetADR)}${adj} — will be used when publishing the rate feed`, color: '#6366f1' });
   } else if (recommendedADR) {
-    insights.push({ text: `Recommended Airbnb rate: ${fmt(recommendedADR)} per weekday night excl. cleaning (${MONTHS[mo1 - 1]}: last year plus yearly growth, old-fee bookings adjusted)${feesFor(propertyId).weekendUpliftPct ? ` · Fri/Sat +${feesFor(propertyId).weekendUpliftPct}%` : ''} — approve or override below`, color: '#6366f1' });
+    insights.push({ text: `Recommended Airbnb rate: ${fmt(recommendedADR)} per weekday night excl. cleaning (${MONTHS[mo1 - 1]}: last year plus yearly growth, old-fee bookings adjusted)${feesFor(propertyId).weekendUpliftPct ? ` · Fri/Sat +${feesFor(propertyId).weekendUpliftPct}%` : ''} — approve or override it on the Calendar view`, color: '#6366f1' });
   }
 
   if (!insights.length) return el('div', {});
