@@ -19,17 +19,15 @@ The recommendation is **the Airbnb daily rate to set** (excl. cleaning), in
 today's host-only terms — what the guest pays per night.
 
 - **Every past Airbnb booking is put on that scale:** nightly rate = (booking
-  total − cleaning) ÷ nights; old split-fee bookings × (1 + guest fee), since
-  their guests paid the fee on top; new host-only ones as they are. So old and
-  new bookings blend without dragging the rate down.
+  total − cleaning) ÷ nights. New host-only bookings are used as they are. Old
+  split-fee ones are converted according to **Old-fee prices should keep**
+  (Settings): *what I receive* (default) — total × (1 − old host fee) ÷
+  (1 − today's host fee), so you are paid the same; *what the guest paid* —
+  total × (1 + guest fee), so the guest pays the same and you receive less.
 - **Cleaning fee after the change** (Settings): *keep* (default) — your
-  Airbnb cleaning fee stays as it is, so the guest fee your guests used to pay
-  on cleaning moves into the nightly rate: (booking total × (1 + guest fee) −
-  cleaning) ÷ nights, e.g. €160 total, €40 cleaning, 3 nights, 19% → €50 a
-  night, and the guest pays €190 as before. *Raise* — you raise the cleaning
-  fee by the guest fee too: (booking total − cleaning) ÷ nights × (1 + guest
-  fee) = €48 a night + €48 cleaning. The guest fee your guests paid can be
-  checked in the Airbnb app (guest total ÷ booking total; 19% ≈ 16% + VAT).
+  Airbnb cleaning fee stays as it is, so the whole increase goes into the
+  nightly rate: (converted total − cleaning) ÷ nights. *Raise* — the cleaning
+  fee rises by the same proportion: (total − cleaning) ÷ nights × the factor.
 - **Which model a booking was on** comes from its own import figures (service
   fee ÷ gross earnings: ≥ 10% = host-only), else its booking date (≥ 13 Oct
   2026 = host-only), else its check-in (before the switch = split).
@@ -41,16 +39,24 @@ today's host-only terms — what the guest pays per night.
 - **Weekend uplift** (Settings, default 10%) applies to Friday and Saturday
   nights. Past weekend nights are brought back to the weekday level before
   blending, so the uplift isn't counted twice.
-- **Yearly price growth** (Settings, default 0%) raises older years' rates per
-  year before blending.
-- **Year weights** are unchanged: the target date's year 3× per night, each
-  year before × 0.65 (1.95×, 1.27×, 0.82×…); 5+ nights in the same month and
-  year stand alone.
+
+### The model (`js/core/pricing-model.js`)
+
+- **Last year's same month** is the base, as a weekday rate. If it has fewer
+  than 15 weighted nights, earlier years are added until it does.
+- **Yearly growth** raises past years to the target year. Per property it is
+  the median change of a month against the same month a year earlier (last two
+  years, at least 3 comparable months, kept between 0% and 8%). A property's own
+  **Growth %** (STR Daily Rates) beats a non-zero global one (Settings), which
+  beats the measured one.
+- **Nights already booked** in the target month are used alone once there are 5;
+  fewer are blended with the base.
+- Last-minute bookings and stays of 28+ nights count half.
+
 - **Confirmed monthly targets** are the weekday Airbnb rate (weekends get the
-  uplift). Targets confirmed before this change were payouts per night; they're
-  read on the new scale (× (1 + guest fee) ÷ (1 − old host fee) ≈ × 1.18)
-  without being rewritten, and saved with `basis: 'airbnb_rate'` when next
-  confirmed.
+  uplift). Targets confirmed before the fee change were payouts per night;
+  they're read as target ÷ (1 − today's host fee) (or, keeping the guest price,
+  target × (1 + guest fee) ÷ (1 − old host fee)) without being rewritten.
 - **"You receive"** shows what a night at that rate pays out after Airbnb's
   current fee.
 

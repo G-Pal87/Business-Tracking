@@ -7,7 +7,8 @@ import { listActive, listActivePayments, byId, upsert, softDelete, newId, format
 import { fetchICal, parseICal, mergeBlocksChecked, isOwnerBlockSummary } from '../core/ical.js';
 import { publishSnapshotBranch, fetchBranchFileText, dispatchRepoEvent } from '../core/github.js';
 import { AIRBNB_CLEANING_FEE } from '../core/config.js';
-import { feeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, weekendFactor, isWeekendNight, leadDays, isLastMinute, growthFactor, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
+import { feeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, weekendFactor, isWeekendNight, leadDays, isLastMinute, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
+import { growthFor, selectPools, OWN_YEAR_NIGHTS, LONG_STAY_NIGHTS, LONG_STAY_WEIGHT } from '../core/pricing-model.js';
 import { openPaymentForm } from './payments.js';
 import { todayYmd, addDaysYmd, addMonthsYmd } from '../core/dates.js';
 import { strategySettings, resolveStrategy, strategyEffect, STRATEGY_LABEL, STRATEGIES, SOURCE_LABEL, gapRunLength, specialDateFor, clampRate, GAP_DEFAULTS } from '../core/pricing-strategy.js';
@@ -203,7 +204,7 @@ function buildHistoricNightMap(propertyId) {
     // down), and count last-minute ones — often priced down to fill the
     // night — at reduced weight.
     const lead = leadDays(p.airbnbBookingDate, ci);
-    const learnW = feeModel ? (isLastMinute(lead) ? LAST_MINUTE_WEIGHT : 1) : 0;
+    const learnW = feeModel ? (isLastMinute(lead) ? LAST_MINUTE_WEIGHT : 1) * (nights >= LONG_STAY_NIGHTS ? LONG_STAY_WEIGHT : 1) : 0;
     const guest = p.guestName || (p.notes || '').split(' · ')[0] || '';
     for (const cur of nightsOf(ci, co)) {
       map.set(cur, {
@@ -226,23 +227,16 @@ function buildHistoricNightMap(propertyId) {
 }
 
 // ── Suggestion engine ─────────────────────────────────────────────────────────
-// Priority: current year (3×) > year-1 (1.95×) > year-2 (1.27×) > year-3 (0.82×) …
-// Each prior year is weighted at PRIOR_YEAR_DECAY of the year before it.
-// Same-day data uses the same decay (no separate SAME_DAY_WEIGHT).
-// Current year stands alone when its effectiveN ≥ STANDALONE_THRESHOLD.
-const MIN_SAME_DAY_YEARS   = 2;
-const CURRENT_YEAR_WEIGHT  = 3;    // weight for the current year's per-night data
-const PRIOR_YEAR_DECAY     = 0.65; // each prior year = previous year × this factor
-const STANDALONE_THRESHOLD = 15;   // effectiveN above which current year needs no prior blend
-
-function buildSuggester(histMap) {
+// Last year's same month, raised by the apartment's yearly growth
+// (js/core/pricing-model.js). Older years only fill in a thin last year; nights
+// already booked in the target month take over once there are enough.
+function buildSuggester(histMap, prop = null) {
   const byYearMonth = new Map();
-  const byMonthDay  = new Map();
   const all = [];
   const fs = feeSettings(state.db.settings?.airbnb);
   for (const [date, info] of histMap) {
     if (!(info.learnW > 0)) continue;           // direct bookings aren't learnt from
-    const ym = date.slice(0, 7), md = date.slice(5);
+    const ym = date.slice(0, 7);
     const wf = weekendFactor(date, fs);
     const entry = {
       date, rate: info.rate, adr: info.adr || info.rate,
@@ -254,66 +248,32 @@ function buildSuggester(histMap) {
       feeModel: info.feeModel || null, bookingDate: info.bookingDate || ''
     };
     (byYearMonth.get(ym) || byYearMonth.set(ym, []).get(ym)).push(entry);
-    (byMonthDay.get(md)  || byMonthDay.set(md,  []).get(md)).push(entry);
     all.push(entry);
   }
-  // Weighted by each night's learning weight (last-minute nights count less).
+  const growth = growthFor(prop, fs.growthPct, all, todayStr());
   const cnt    = arr => arr.reduce((s, r) => s + r.w, 0);
   const avg    = arr => arr.reduce((s, r) => s + r.base * r.w, 0) / cnt(arr);
   const avgADR = arr => arr.reduce((s, r) => s + r.adrBase * r.w, 0) / cnt(arr);
 
-  // Per-night weight for data that is `yearsAgo` years old.
-  function yrWeight(yearsAgo) {
-    return CURRENT_YEAR_WEIGHT * Math.pow(PRIOR_YEAR_DECAY, yearsAgo);
-  }
-  // Format weight for display: "3×", "1.95×", "1.27×" …
-  function fmtW(w) { return Number.isInteger(w) ? `${w}` : w.toFixed(2); }
-
-  // suggest() runs for every open night of a month/feed (365 per feed), but
-  // everything below depends only on (year, month) or (year, month-day) and
-  // the buckets above never change — so each piece is computed once and
-  // reused. Averages are memoized per entries array (same array → same
-  // float, identical to recomputing it).
-  const avgMemo = new WeakMap();
-  const poolAvg = arr => {
-    let a = avgMemo.get(arr);
-    if (!a) { a = { rate: avg(arr), adr: avgADR(arr) }; avgMemo.set(arr, a); }
-    return a;
-  };
-  const monthPoolMemo = new Map(); // `${yr}|${mo}` -> pools, newest first
-  const monthPools = (yr, yrNum, mo, moName) => {
+  // suggest() runs for every open night of a month/feed (365 per feed), but the
+  // pools depend only on (year, month), so each is computed once.
+  const monthPoolMemo = new Map(); // `${yr}|${mo}` -> chosen pools, newest first
+  const monthPools = (yr, mo, moName) => {
     const key = `${yr}|${mo}`;
-    let base = monthPoolMemo.get(key);
-    if (!base) {
-      base = [];
+    let chosen = monthPoolMemo.get(key);
+    if (!chosen) {
+      const pools = [];
       for (const [ym2, entries] of byYearMonth) {
         if (ym2.slice(5, 7) !== mo) continue;
         const yr2 = ym2.slice(0, 4);
-        const yearsAgo = yrNum - Number(yr2);
-        if (yearsAgo < 0) continue;
-        base.push({ yr2, yearsAgo, entries, weight: yrWeight(yearsAgo),
-          label: `${moName} ${yr2}` });
+        const yearsAgo = Number(yr) - Number(yr2);
+        if (yearsAgo >= 0) pools.push({ yr2, yearsAgo, entries, label: `${moName} ${yr2}` });
       }
-      base.sort((a, b) => a.yearsAgo - b.yearsAgo);
-      monthPoolMemo.set(key, base);
+      pools.sort((a, b) => a.yearsAgo - b.yearsAgo);
+      chosen = selectPools(pools, growth.pct);
+      monthPoolMemo.set(key, chosen);
     }
-    return base.map(p => ({ ...p })); // fresh pool objects per call (the blend sets rate/adr on them)
-  };
-  const priorDayMemo = new Map(); // `${yr}|${MM-DD}` -> Map(prior year -> entries)
-  const priorDays = (yr, md) => {
-    const key = `${yr}|${md}`;
-    let m = priorDayMemo.get(key);
-    if (!m) {
-      m = new Map();
-      for (const e of (byMonthDay.get(md) || [])) {
-        const yr2 = e.date.slice(0, 4);
-        if (yr2 === yr) continue;
-        if (!m.has(yr2)) m.set(yr2, []);
-        m.get(yr2).push(e);
-      }
-      priorDayMemo.set(key, m);
-    }
-    return m;
+    return chosen;
   };
   const cyContextMemo = new Map(); // ym -> context | null
   const cyContext = (yr, ym) => {
@@ -336,104 +296,48 @@ function buildSuggester(histMap) {
 
   return function suggest(date) {
     const ym     = date.slice(0, 7);
-    const dayStr = date.slice(8);
     const mo     = date.slice(5, 7);
     const moName = MONTHS[Number(mo) - 1];
     const yr     = ym.slice(0, 4);
-    const yrNum  = Number(yr);
-
-    const ymArr = byYearMonth.get(ym) || [];
-
-    // All years that have data for this same month, sorted newest-first.
-    const monthByYear = monthPools(yr, yrNum, mo, moName);
-
-    // Same calendar-day data split by prior year.
-    const priorDayMap = priorDays(yr, date.slice(5));
-    const priorDayYears = priorDayMap.size;
+    const ymArr  = byYearMonth.get(ym) || [];
 
     // Current-year context from other months (reference only — not part of blend).
     const currentYearContext = !ymArr.length ? cyContext(yr, ym) : null;
 
-    // ── Decide which pools to use ──────────────────────────────────────────
-    const pools = [];
-    const currentEffN = cnt(ymArr) * CURRENT_YEAR_WEIGHT;
-
-    if (ymArr.length && currentEffN >= STANDALONE_THRESHOLD) {
-      // Strong current-year signal — use alone, no prior blend needed.
-      pools.push(monthByYear.find(p => p.yearsAgo === 0));
-
-    } else if (ymArr.length) {
-      // Thin current-year signal — blend with prior years, each decayed.
-      for (const p of monthByYear) pools.push(p);
-
-    } else {
-      // No current-year data at all.
-      if (priorDayYears >= MIN_SAME_DAY_YEARS) {
-        // Same calendar-day, per-year decay.
-        for (const [yr2, entries] of priorDayMap) {
-          const yearsAgo = yrNum - Number(yr2);
-          pools.push({ yr2, yearsAgo, entries, weight: yrWeight(yearsAgo),
-            label: `${moName} ${yr2} day ${dayStr}` });
-        }
-        pools.sort((a, b) => a.yearsAgo - b.yearsAgo);
-      } else {
-        // Month average, per-year decay.
-        for (const p of monthByYear) if (p.yearsAgo > 0) pools.push(p);
-        if (!pools.length && all.length)
-          pools.push({ label: 'overall history', entries: all, weight: 1 });
-      }
-    }
+    let pools = monthPools(yr, mo, moName).map(p => ({ ...p }));
+    if (!pools.length && all.length)
+      pools = [{ label: 'overall history', entries: all, weight: 1, n: cnt(all), rate: avg(all), adr: avgADR(all) }];
     if (!pools.length) return null;
 
-    // ── Weighted blend ─────────────────────────────────────────────────────
-    // Pool rates are weekday-equivalent; older years are brought forward by
-    // the yearly growth %, and the target night's weekend uplift is applied
-    // to the blend.
     let totalW = 0, rateSum = 0, adrSum = 0;
     for (const pool of pools) {
-      const pa  = poolAvg(pool.entries);
-      const g   = growthFactor(pool.yearsAgo || 0, fs);
-      pool.rate = pa.rate * g;
-      pool.adr  = pa.adr * g;
-      pool.n    = cnt(pool.entries);
-      const w   = pool.n * pool.weight;
-      rateSum  += pool.rate * w; adrSum += pool.adr * w; totalW += w;
+      const w = pool.n * pool.weight;
+      rateSum += pool.rate * w; adrSum += pool.adr * w; totalW += w;
     }
     const wfDate      = weekendFactor(date, fs);
     const weekdayRate = rateSum / totalW;
     const blendedRate = weekdayRate * wfDate;
     const blendedADR  = (adrSum / totalW) * wfDate;
-    const effectiveN  = Math.round(totalW);
+    const effectiveN  = Math.round(pools.reduce((a, p) => a + p.n, 0));
     const confidence  = effectiveN >= 15 ? 'high' : effectiveN >= 5 ? 'medium' : 'low';
 
-    const basis = pools.length > 1
-      ? pools.map(p => `${p.label} (${p.entries.length}n, ${fmtW(p.weight)}×)`).join(' + ')
-      : `${pools[0].label} (${pools[0].entries.length} night${pools[0].entries.length !== 1 ? 's' : ''})`;
-
-    const fallbackReason = !ymArr.length
-      ? (priorDayYears > 0 && priorDayYears < MIN_SAME_DAY_YEARS
-          ? `Only ${priorDayYears} year of day-${dayStr} data (need ${MIN_SAME_DAY_YEARS}) — using ${moName} average`
-          : `No ${moName} ${yr} bookings yet`)
-      : null;
+    const basis = pools.map(p => `${p.label} (${p.entries.length} night${p.entries.length !== 1 ? 's' : ''})`).join(' + ');
+    const fallbackReason = !ymArr.length ? `No ${moName} ${yr} bookings yet` : null;
 
     // Plain-language reasoning.
-    const priorPools = pools.filter(p => p.yearsAgo > 0);
+    const priors = pools.filter(p => p.yearsAgo > 0).map(p => `${p.label} (${p.entries.length} nights)`).join(' and ');
+    const grown = priors && growth.pct ? `, raised ${growth.pct}% per year` : '';
     const why = ymArr.length
-      ? (pools.length > 1
-          ? `${moName} ${yr}: ${ymArr.length}n at ${fmtW(CURRENT_YEAR_WEIGHT)}× — blended with: ${priorPools.map(p => `${p.yr2} (${p.entries.length}n at ${fmtW(p.weight)}×)`).join(', ')}.`
-          : `${moName} ${yr}: ${ymArr.length} night${ymArr.length > 1 ? 's' : ''} — strong standalone signal, no prior-year blend needed.`)
-      : (priorDayYears >= MIN_SAME_DAY_YEARS
-          ? `No ${moName} ${yr} bookings yet. Day-${dayStr} data (per-year decay): ${pools.map(p => `${p.yr2} (${p.entries.length}n at ${fmtW(p.weight)}×)`).join(', ')}.`
-          : pools[0]?.label !== 'overall history'
-              ? `No ${moName} ${yr} bookings yet. Prior-year ${moName} data (per-year decay): ${pools.map(p => `${p.yr2} (${p.entries.length}n at ${fmtW(p.weight)}×)`).join(', ')}.`
-              : 'No month-specific history found — using overall property average.');
-
-    const confidenceNote = buildConfidenceNote(pools, effectiveN, confidence, moName, yr, dayStr, priorDayYears, currentEffN);
+      ? (priors ? `${moName} ${yr} has only ${ymArr.length} night(s) booked, so it is blended with ${priors}${grown}.`
+                : `${moName} ${yr} has ${ymArr.length} nights booked — used on their own.`)
+      : (priors ? `No ${moName} ${yr} bookings yet: based on ${priors}${grown}.`
+                : 'No history for this month — using the overall property average.');
 
     return {
       rate: blendedRate, adr: blendedADR, weekdayRate,
-      weekendUpliftPct: wfDate > 1 ? fs.weekendUpliftPct : 0, growthPct: fs.growthPct,
-      basis, confidence, effectiveN, confidenceNote, why,
+      weekendUpliftPct: wfDate > 1 ? fs.weekendUpliftPct : 0,
+      growthPct: priors ? growth.pct : 0, growth,
+      basis, confidence, effectiveN, confidenceNote: buildConfidenceNote(effectiveN, confidence), why,
       pools, sources: pools.flatMap(p => p.entries),
       fallbackReason, currentYearContext
     };
@@ -446,7 +350,7 @@ function buildSuggester(histMap) {
 // buildSuggester's result, with `rate` adjusted and the unadjusted rate kept
 // as `historyRate`, plus `strategy` ({ strategy, source, as, pct, lmPct, note }).
 function buildPricedSuggester(propertyId, histMap) {
-  const base = buildSuggester(histMap);
+  const base = buildSuggester(histMap, byId('properties', propertyId));
   const ss = strategySettings(state.db.settings?.airbnb);
   const prop = byId('properties', propertyId);
   const today = todayStr();
@@ -541,33 +445,10 @@ function monthPace(propertyId, ym, histMap, today = todayStr()) {
   return { curOcc, lyOcc: lyBooked / lyDim * 100, lyFinal: lyAll / lyDim * 100 };
 }
 
-function buildConfidenceNote(pools, effectiveN, confidence, moName, yr, dayStr, priorDayYears, currentEffN) {
-  const curPool        = pools.find(p => p.yearsAgo === 0);
-  const priorPools     = pools.filter(p => p.yearsAgo > 0);
-  const totalPriorN    = priorPools.reduce((s, p) => s + p.entries.length, 0);
-  const priorYearRange = priorPools.length
-    ? (priorPools.length === 1
-        ? priorPools[0].yr2
-        : `${priorPools[priorPools.length - 1].yr2}–${priorPools[0].yr2}`)
-    : '';
-
-  if (confidence === 'high') {
-    if (curPool && priorPools.length)
-      return `Strong signal: ${curPool.entries.length} ${yr} night${curPool.entries.length > 1 ? 's' : ''} (${CURRENT_YEAR_WEIGHT}×) + ${totalPriorN} prior-year nights (${priorYearRange}, decay-weighted)`;
-    if (curPool)
-      return `${curPool.entries.length} ${moName} ${yr} nights — strong current-year signal, no prior blend needed`;
-    return `${totalPriorN} nights across ${priorYearRange} — solid prior-year baseline`;
-  }
-  if (confidence === 'medium') {
-    if (curPool)
-      return `${curPool.entries.length} ${moName} ${yr} night${curPool.entries.length > 1 ? 's' : ''} blended with ${totalPriorN} prior-year nights (${priorYearRange}) — moderate confidence`;
-    return `${totalPriorN} prior-year nights (${priorYearRange}) — no ${moName} ${yr} data yet`;
-  }
-  if (curPool)
-    return `Only ${curPool.entries.length} ${moName} ${yr} night${curPool.entries.length > 1 ? 's' : ''} — low confidence; rate will shift as more ${yr} bookings arrive`;
-  if (priorDayYears === 1)
-    return `Only 1 year of day-${dayStr} history — insufficient for reliable same-day signal`;
-  return `Very little data — treat as rough estimate only`;
+function buildConfidenceNote(effectiveN, confidence) {
+  if (confidence === 'high') return `${effectiveN} weighted nights of history — a solid base`;
+  if (confidence === 'medium') return `${effectiveN} weighted nights of history — moderate confidence`;
+  return 'Very little data — treat as rough estimate only';
 }
 
 // ── Monthly stats (for trend chart + insights) ───────────────────────────────
@@ -725,26 +606,13 @@ function renderYearComparisonTable(data, month1, ccy) {
   return wrap;
 }
 
-// Recommended target = average NET nightly rate (excl. cleaning) for the same
-// calendar month across all years, from the deduplicated night map. Net of
-// cleaning on purpose: a confirmed target is published as the nightly
-// `amount` in the rates feed, same basis as booked/suggested nights, while
-// the feed carries the cleaning fee separately (once per booking) — a target
-// with cleaning amortised in double-counted it.
+// Recommended target = the model's weekday rate for that month (same history
+// and growth as the daily suggestions, before strategy and limits). Weekends
+// get the uplift wherever the rate is applied.
 function computeRecommendedADR(propertyId, month1, histMap = historicNightMap(propertyId), year = null) {
-  // Weekday Airbnb daily rate (weekend nights brought back to the weekday
-  // level), Airbnb bookings only, last-minute nights at reduced weight, older
-  // years brought forward by the yearly growth %. Weekends get the uplift on
-  // top wherever the rate is applied.
-  const fs = feeSettings(state.db.settings?.airbnb);
-  const mo = String(month1).padStart(2, '0');
-  let sum = 0, n = 0;
-  for (const [d, info] of histMap) {
-    if (d.slice(5, 7) !== mo || !(info.base > 0) || !(info.learnW > 0)) continue;
-    const g = year ? growthFactor(year - Number(d.slice(0, 4)), fs) : 1;
-    sum += info.base * g * info.learnW; n += info.learnW;
-  }
-  return n > 0 ? Math.round(sum / n) : null;
+  const y = year || Number(todayStr().slice(0, 4));
+  const s = buildSuggester(histMap, byId('properties', propertyId))(`${y}-${String(month1).padStart(2, '0')}-15`);
+  return s ? Math.round(s.weekdayRate) : null;
 }
 
 // How much lower last-minute Airbnb bookings (booked < LAST_MINUTE_DAYS days
@@ -1023,6 +891,8 @@ function renderGapBanner(container, propertyId, onRerender) {
 // old-fee bookings convert. Dismissable (remembered in this browser).
 const FEE_REMINDER_KEY = 'bt.strGuestFeeReminder.dismissed';
 function guestFeeReminder() {
+  // The guest fee only matters to the rates when old prices keep what guests paid.
+  if (feeSettings(state.db.settings?.airbnb).feeProtect !== 'guest') return el('div', {});
   const fs = feeSettings(state.db.settings?.airbnb);
   let dismissed = false;
   try { dismissed = localStorage.getItem(FEE_REMINDER_KEY) === '1'; } catch { /* storage blocked */ }
@@ -1545,6 +1415,25 @@ function build() {
   syncLimits();
   propSel.addEventListener('change', syncLimits);
   bar.appendChild(limits);
+  // Per-property yearly growth; empty = measured from its own history.
+  const growI = input({ type: 'number', min: '-50', max: '100', step: '0.5', placeholder: 'auto', style: 'width:64px' });
+  const syncGrowth = () => {
+    const p = byId('properties', _propId);
+    growI.value = p?.growthPct != null ? String(p.growthPct) : '';
+  };
+  growI.onchange = () => {
+    const p = byId('properties', _propId);
+    if (!p) return;
+    const v = parseFloat(growI.value);
+    const growthPct = Number.isFinite(v) ? Math.max(-50, Math.min(100, v)) : null;
+    if ((p.growthPct ?? null) === growthPct) return;
+    upsert('properties', { ...p, growthPct });
+    toast(`Yearly growth for ${p.name}: ${growthPct == null ? 'automatic' : `${growthPct}%`}`, 'success');
+    setTimeout(rerender, 150);
+  };
+  syncGrowth();
+  propSel.addEventListener('change', syncGrowth);
+  bar.appendChild(el('label', { style: 'display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted)', title: "How much last year's prices are raised per year. Empty = measured from this property's history (0–8%)." }, 'Growth %', growI));
   bar.appendChild(sitePriceBtn);
   bar.appendChild(publishBtn);
   wrap.appendChild(bar);
@@ -1920,7 +1809,9 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
       if (hist.cleaningFee != null) body.appendChild(row('of which cleaning fee (as charged)', fmt(hist.cleaningFee, hist.currency), true));
       body.appendChild(section('Formula'));
       const clean = hist.cleaningFee || 0;
-      if (hist.feeModel === 'split') {
+      if (hist.feeModel === 'split' && feeSettings(state.db.settings?.airbnb).feeProtect !== 'guest') {
+        body.appendChild(row('Airbnb daily rate (pays you the same after today\'s fee)', fmt(hist.rate, hist.currency)));
+      } else if (hist.feeModel === 'split') {
         const fs = feeSettings(state.db.settings?.airbnb);
         const g = (1 + fs.guestFeePct / 100).toFixed(2);
         if (fs.cleaningStrategy === 'raise') body.appendChild(row('Airbnb daily rate', `(${fmt(hist.gross, hist.currency)} − ${fmt(clean, hist.currency)} cleaning) ÷ ${hist.nights} × ${g} old guest fee = ${fmt(hist.rate, hist.currency)}`));
@@ -1991,20 +1882,19 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
       const fs = feeSettings(state.db.settings?.airbnb);
       const mon = MONTHS[Number(date.slice(5, 7)) - 1], yr = date.slice(0, 4);
       const cur = s.pools.find(p => p.yearsAgo === 0), priors = s.pools.filter(p => p.yearsAgo > 0);
-      const sameDay = s.pools.some(p => / day \d+$/.test(p.label || ''));
       const nightsTxt = n => `${n} night${n !== 1 ? 's' : ''}`;
       const why = cur && !priors.length ? `Based on ${nightsTxt(cur.entries.length)} of ${mon} ${yr} already booked on Airbnb.`
-        : cur ? `Based on ${nightsTxt(cur.entries.length)} of ${mon} ${yr} already booked (counts most), plus ${priors.map(p => `${p.yr2} (${nightsTxt(p.entries.length)})`).join(' and ')}.`
-        : priors.length ? `No ${mon} ${yr} bookings yet — based on ${mon}${sameDay ? ` ${Number(date.slice(8))}` : ''} in ${priors.map(p => `${p.yr2} (${nightsTxt(p.entries.length)})`).join(' and ')}; recent years count more.`
+        : cur ? `Based on ${nightsTxt(cur.entries.length)} of ${mon} ${yr} already booked, plus ${priors.map(p => `${p.yr2} (${nightsTxt(p.entries.length)})`).join(' and ')}.`
+        : priors.length ? `No ${mon} ${yr} bookings yet — based on ${mon} in ${priors.map(p => `${p.yr2} (${nightsTxt(p.entries.length)})`).join(' and ')}.`
         : 'Little history for this month — based on the property\'s overall average.';
       const src = s.sources || [];
-      const splitN = src.filter(e => e.feeModel === 'split').length, lmN = src.filter(e => e.w < 1).length;
+      const splitN = src.filter(e => e.feeModel === 'split').length, lmN = src.filter(e => isLastMinute(e.lead)).length;
       const fmt0 = v => formatMoney(Math.round(v), ccy, { maxFrac: 0 });
       const notes = [
-        splitN ? `Old-fee bookings at what their guests paid (+${fs.guestFeePct}% guest fee${fs.cleaningStrategy === 'keep' ? ', cleaning fee unchanged' : ''})` : '',
+        splitN ? (fs.feeProtect === 'guest' ? `Old-fee bookings at what their guests paid (+${fs.guestFeePct}% guest fee${fs.cleaningStrategy === 'keep' ? ', cleaning fee unchanged' : ''})` : 'Old-fee bookings raised so you receive the same') : '',
         lmN ? `${nightsTxt(lmN)} booked last-minute count half` : '',
         s.weekendUpliftPct ? `Weekend +${s.weekendUpliftPct}%` : '',
-        s.growthPct ? `Older years +${s.growthPct}%/yr` : ''
+        s.growthPct ? `Past years +${s.growthPct}%/yr${s.growth?.source === 'measured' ? ` (measured over ${s.growth.months} months)` : ''}` : ''
       ].filter(Boolean);
       const confColor = s.confidence === 'high' ? '#10b981' : s.confidence === 'medium' ? '#f59e0b' : '#ef4444';
       const disc = target?.discountPct != null ? target.discountPct : (state.db.settings?.airbnb?.globalDiscountPct || 0);
@@ -2055,7 +1945,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
         ctxBox.appendChild(el('div', { style: 'font-weight:600;margin-bottom:3px' }, `${yr} bookings (other months)`));
         ctxBox.appendChild(el('div', {}, `${ctx.nights} nights in ${ctx.months} — avg ADR ${fmt(ctx.avgADR)} · avg Net ${fmt(ctx.avgRate)}`));
         ctxBox.appendChild(el('div', { style: 'color:var(--text-muted);font-size:11px;margin-top:3px' },
-          `These are your current-year ${yr} bookings, but from a different month. They are shown here for context — they do not directly feed the formula above. Once bookings arrive for this month in ${yr}, they will become the primary signal (${CURRENT_YEAR_WEIGHT}× weight).`
+          `These are your current-year ${yr} bookings, but from a different month. They are shown here for context — they do not directly feed the formula above. Once ${OWN_YEAR_NIGHTS} or more nights are booked for this month in ${yr}, they are used on their own.`
         ));
         more.appendChild(ctxBox);
       }
@@ -2078,7 +1968,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
           const left = el('div', {});
           left.appendChild(el('div', { style: 'font-weight:600' }, pool.label));
           const wLabel = Number.isInteger(pool.weight) ? `${pool.weight}` : pool.weight.toFixed(2);
-          const lmNights = pool.entries.filter(e => e.w < 1).length;
+          const lmNights = pool.entries.filter(e => isLastMinute(e.lead)).length;
           left.appendChild(el('div', { style: 'color:var(--text-muted);font-size:11px' }, `${pool.entries.length} night${pool.entries.length !== 1 ? 's' : ''}${lmNights ? ` (${lmNights} last-minute at ½)` : ''} · weight ${wLabel}×`));
           const right = el('div', { style: 'text-align:right' });
           right.appendChild(el('div', {}, `ADR ${fmt(poolAvgAdr)}`));
@@ -2117,7 +2007,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
         // bookings alike; this is the price that pays that out today.
         const fs = feeSettings(state.db.settings?.airbnb);
         if (s.weekendUpliftPct) more.appendChild(row(`Weekend uplift (Fri/Sat)`, `${fmt(s.weekdayRate)} weekday + ${s.weekendUpliftPct}%`, true));
-        if (s.growthPct) more.appendChild(row('Yearly growth applied to older years', `+${s.growthPct}%/yr`, true));
+        if (s.growthPct) more.appendChild(row('Yearly growth applied to past years', `+${s.growthPct}%/yr`, true));
         more.appendChild(row(`You'd receive (after Airbnb's ${fs.hostOnly ? fs.hostFeePct : fs.splitHostFeePct}% fee)`, fmt(payoutForRate(s.rate, fs)), true));
       }
       const cleanEst = s.adr - s.rate;
@@ -2131,7 +2021,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
           if (!bkMap.has(key)) bkMap.set(key, {
             checkIn: src.checkIn, checkOut: src.checkOut,
             code: src.code, label: src.label,
-            feeModel: src.feeModel, bookingDate: src.bookingDate, lastMinute: src.w < 1,
+            feeModel: src.feeModel, bookingDate: src.bookingDate, lastMinute: isLastMinute(src.lead),
             rateSum: 0, adrSum: 0, n: 0
           });
           const b = bkMap.get(key); b.rateSum += src.rate; b.adrSum += src.adr; b.n++;
@@ -2169,7 +2059,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
           formulaEl.appendChild(el('div', {}, `ADR = (${adrParts}) ÷ ${totalN} = ${fmt(avgAdr)}`));
           formulaEl.appendChild(el('div', { style: 'margin-top:2px' }, `Net = (${netParts}) ÷ ${totalN} = ${fmt(avgNet)}`));
         } else {
-          formulaEl.appendChild(el('div', {}, `Plain average of these bookings (the suggestion above weights them by year, weekday and last-minute): ADR ${fmt(avgAdr)} over ${totalN} nights from ${bks.length} bookings`));
+          formulaEl.appendChild(el('div', {}, `Plain average of these bookings (the suggestion above also applies growth, weekday and last-minute weighting): ADR ${fmt(avgAdr)} over ${totalN} nights from ${bks.length} bookings`));
           formulaEl.appendChild(el('div', { style: 'margin-top:2px' }, `Airbnb daily rate ${fmt(avgNet)}`));
         }
         more.appendChild(formulaEl);
@@ -2419,7 +2309,7 @@ function renderInsights({ monthStats, anchor, currentStats, recommendedADR, conf
   // Upside vs recommendation — both net of cleaning (see computeRecommendedADR)
   if (currentStats.netRate && recommendedADR && currentStats.netRate < recommendedADR * 0.92) {
     const upside = recommendedADR - currentStats.netRate;
-    insights.push({ text: `Current net rate ${fmt(currentStats.netRate)} is ${fmt(upside)} below the ${MONTHS[mo1 - 1]} historical average — pricing may be conservative`, color: '#f59e0b' });
+    insights.push({ text: `Current net rate ${fmt(currentStats.netRate)} is ${fmt(upside)} below the ${MONTHS[mo1 - 1]} recommendation — pricing may be conservative`, color: '#f59e0b' });
   }
 
   // Confirmed target note
@@ -2427,7 +2317,7 @@ function renderInsights({ monthStats, anchor, currentStats, recommendedADR, conf
     const adj = confirmed.adjustmentPct ? ` (${confirmed.adjustmentPct > 0 ? '+' : ''}${confirmed.adjustmentPct}% adjustment)` : '';
     insights.push({ text: `Confirmed target for ${MONTHS[mo1 - 1]} ${yr}: ${fmt(confirmed.targetADR)}${adj} — will be used when publishing the rate feed`, color: '#6366f1' });
   } else if (recommendedADR) {
-    insights.push({ text: `Recommended Airbnb rate: ${fmt(recommendedADR)} per weekday night excl. cleaning (${MONTHS[mo1 - 1]} history, all years, old fee bookings adjusted)${feeSettings(state.db.settings?.airbnb).weekendUpliftPct ? ` · Fri/Sat +${feeSettings(state.db.settings?.airbnb).weekendUpliftPct}%` : ''} — approve or override below`, color: '#6366f1' });
+    insights.push({ text: `Recommended Airbnb rate: ${fmt(recommendedADR)} per weekday night excl. cleaning (${MONTHS[mo1 - 1]}: last year plus yearly growth, old-fee bookings adjusted)${feeSettings(state.db.settings?.airbnb).weekendUpliftPct ? ` · Fri/Sat +${feeSettings(state.db.settings?.airbnb).weekendUpliftPct}%` : ''} — approve or override below`, color: '#6366f1' });
   }
 
   if (!insights.length) return el('div', {});
@@ -2464,7 +2354,7 @@ function renderADRTargetForm({ propertyId, anchor, recommendedADR, confirmed, cc
     const recRow = el('div', { style: 'font-size:13px;margin-bottom:12px' });
     recRow.appendChild(el('span', { style: 'color:var(--text-muted)' }, 'Recommended: '));
     recRow.appendChild(el('strong', {}, fmt(recommendedADR)));
-    recRow.appendChild(el('span', { style: 'font-size:11px;color:var(--text-muted);margin-left:6px' }, `(weekday Airbnb daily rate excl. cleaning — ${MONTHS[mo1 - 1]} Airbnb bookings, all years, old-fee ones at what their guests paid)`));
+    recRow.appendChild(el('span', { style: 'font-size:11px;color:var(--text-muted);margin-left:6px' }, `(weekday Airbnb daily rate excl. cleaning — ${MONTHS[mo1 - 1]} last year's Airbnb bookings plus yearly growth, old-fee ones adjusted)`));
     wrap.appendChild(recRow);
   } else {
     wrap.appendChild(el('div', { style: 'font-size:13px;color:var(--text-muted);margin-bottom:12px' }, 'No historical data for this month yet. Enter a target ADR manually.'));

@@ -45,6 +45,9 @@ export function feeSettings(af = {}) {
     // on cleaning moves into the nightly rate; 'raise': you raise the
     // cleaning fee by the guest fee too, so it stays with cleaning.
     cleaningStrategy: af.cleaningStrategy === 'raise' ? 'raise' : 'keep',
+    // What old split-fee prices are converted to keep: 'payout' (default) —
+    // what you received; 'guest' — what the guest paid.
+    feeProtect: af.feeProtect === 'guest' ? 'guest' : 'payout',
     growthPct: num(af.growthPct, DEFAULT_GROWTH_PCT)
   };
 }
@@ -96,7 +99,9 @@ export function airbnbRatePerNight(p, nights, fs = feeSettings()) {
   if (!model) return (Number(p.amount) - cleaning) / nights;
   const gross = Number(p.airbnbGrossEarnings) > 0 ? Number(p.airbnbGrossEarnings) : Number(p.amount) / (1 - bookingFeeRate(p, fs));
   if (model !== 'split') return (gross - cleaning) / nights;
-  const g = 1 + fs.guestFeePct / 100;
+  const g = fs.feeProtect === 'guest'
+    ? 1 + fs.guestFeePct / 100                                   // same price for the guest
+    : (1 - bookingFeeRate(p, fs)) / (1 - currentFeePct(fs) / 100); // same payout for you
   return fs.cleaningStrategy === 'raise' ? (gross - cleaning) / nights * g : (gross * g - cleaning) / nights;
 }
 
@@ -111,7 +116,12 @@ export function payoutPerNight(p, nights, fs = feeSettings()) {
 // What you receive per night at an Airbnb daily rate, under the current model.
 export function payoutForRate(rate, fs = feeSettings()) {
   if (rate == null) return null;
-  return rate * (1 - (fs.hostOnly ? fs.hostFeePct : fs.splitHostFeePct) / 100);
+  return rate * (1 - currentFeePct(fs) / 100);
+}
+
+// Airbnb's host fee (% incl. VAT) on a booking made today.
+function currentFeePct(fs) {
+  return fs.hostOnly ? fs.hostFeePct : fs.splitHostFeePct;
 }
 
 // What an Airbnb guest pays per night at an Airbnb daily rate: the rate (+ tax);
@@ -145,6 +155,7 @@ export function guestTotalOf(p, fs = feeSettings()) {
 export function targetBase(t, fs = feeSettings()) {
   if (!t || t.targetADR == null) return null;
   if (t.basis === 'airbnb_rate') return Number(t.targetADR);
+  if (fs.feeProtect !== 'guest') return Number(t.targetADR) / (1 - currentFeePct(fs) / 100);
   return Number(t.targetADR) * (1 + fs.guestFeePct / 100) / (1 - fs.splitHostFeePct / 100);
 }
 

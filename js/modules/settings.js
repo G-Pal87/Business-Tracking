@@ -1781,7 +1781,7 @@ function buildStrSettingsCard() {
   const growthI  = pctInput(af.growthPct, DEFAULT_GROWTH_PCT, { min: '-50', max: '100' });
   secPricing.appendChild(el('div', { class: 'form-row horizontal' },
     formRow('Weekend uplift %', weekendI, 'Added to Friday and Saturday nights in STR Daily Rates (suggestions and confirmed targets) and on the website.'),
-    formRow('Yearly price growth %', growthI, 'Older years\' prices are raised by this per year before they feed the recommendations. 0 = use them as they were.')
+    formRow('Yearly price growth %', growthI, 'Past years\' prices are raised by this per year. 0 = measured automatically for each property (0–8%); a property\'s own Growth % in STR Daily Rates beats this.')
   ));
 
   // Pricing strategy (global default; a property or a month can override it in STR Daily Rates).
@@ -1854,6 +1854,12 @@ function buildStrSettingsCard() {
     { value: 'keep', label: 'I keep my Airbnb cleaning fee as it is' },
     { value: 'raise', label: 'I raise my Airbnb cleaning fee by the old guest fee too' }
   ], af.cleaningStrategy === 'raise' ? 'raise' : 'keep');
+  const protectS = select([
+    { value: 'payout', label: 'What I receive (recommended)' },
+    { value: 'guest', label: 'What the guest paid' }
+  ], af.feeProtect === 'guest' ? 'guest' : 'payout');
+  secFees.appendChild(formRow('Old-fee prices should keep', protectS,
+    'How bookings made before 13 Oct 2026 are converted to today\'s fee. What I receive: the price rises enough to pay you the same. What the guest paid: the guest pays the same and you receive less.'));
   secFees.appendChild(formRow('Cleaning fee after the fee change', cleanStratS,
     'Keep: the guest fee your guests used to pay on cleaning moves into the nightly rate, so a guest pays the same total as before (e.g. €40 a night + €40 cleaning, 19% fee → €50 a night). Raise: it stays with cleaning (€48 a night + €48 cleaning).'));
   secFees.appendChild(formRow('Cleaning fee (flat, per booking)', cleanI, 'Flat fee the guest pays for cleaning, once per booking (no guest fee/tax added). Published in the daily-rate feed for the Short-Term-Rentals repo.'));
@@ -1918,6 +1924,7 @@ function buildStrSettingsCard() {
       guestFeePct:       feeI.value === '' ? AIRBNB_GUEST_FEE_PCT : fee,
       feeModel:          modelS.value,
       cleaningStrategy:  cleanStratS.value,
+      feeProtect:        protectS.value,
       hostFeeBasePct:    hostI.value === '' ? DEFAULT_HOST_FEE_BASE_PCT : hostFee,
       vatPct:            vatI.value === '' ? DEFAULT_VAT_PCT : vat,
       weekendUpliftPct:  weekendI.value === '' ? DEFAULT_WEEKEND_UPLIFT_PCT : weekend,
