@@ -26,7 +26,9 @@ const pick = v => (STRATEGIES.includes(v) ? v : null);
 
 export function strategySettings(af = {}) {
   return {
-    strategy: pick(af.pricingStrategy) || DEFAULTS.strategy,
+    // "Fixed prices": no dynamic pricing, whatever a property or month says.
+    fixed: af.fixedPrices === true,
+    strategy: af.fixedPrices === true ? 'balanced' : pick(af.pricingStrategy) || DEFAULTS.strategy,
     fillPct: num(af.fillPct, DEFAULTS.fillPct),
     maximisePct: num(af.maximisePct, DEFAULTS.maximisePct),
     capPct: num(af.autoCapPct, DEFAULTS.capPct),
@@ -38,6 +40,7 @@ export function strategySettings(af = {}) {
 
 // Month (per property) → property → global.
 export function resolveStrategy(ss, prop, ym) {
+  if (ss.fixed) return { strategy: 'balanced', pct: null, source: 'global' };
   const m = prop?.monthStrategies?.[ym];
   if (m && pick(m.strategy)) return { strategy: m.strategy, pct: m.pct != null && m.pct !== '' ? Number(m.pct) : null, source: 'month' };
   if (pick(prop?.pricingStrategy)) return { strategy: prop.pricingStrategy, pct: null, source: 'property' };

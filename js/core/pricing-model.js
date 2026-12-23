@@ -85,3 +85,10 @@ export function selectPools(pools, growthPct) {
   }
   return chosen;
 }
+
+// With fixed prices, only finished months are learnt from, so new bookings
+// don't move the suggestions. With no finished month yet, everything is.
+export function finishedNights(histMap, thisMonth) {
+  const done = new Map([...histMap].filter(([date, i]) => date.slice(0, 7) < thisMonth && i.learnW > 0));
+  return done.size ? done : histMap;
+}

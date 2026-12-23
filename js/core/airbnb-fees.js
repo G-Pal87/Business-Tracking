@@ -184,3 +184,11 @@ export function growthFactor(yearsAgo, fs = feeSettings()) {
 }
 
 export const FEE_MODEL_LABEL = { host_only: 'new Airbnb fee (host-only)', split: 'old Airbnb fee (split)' };
+
+// The fee settings as they apply to one property: its own weekend uplift
+// (property.weekendUpliftPct, 0 included) replaces the one in Settings.
+export function propertyFeeSettings(af, prop) {
+  const fs = feeSettings(af);
+  const own = prop?.weekendUpliftPct;
+  return own == null || own === '' || !Number.isFinite(Number(own)) ? fs : { ...fs, weekendUpliftPct: Number(own) };
+}

@@ -7,8 +7,8 @@ import { listActive, listActivePayments, byId, upsert, softDelete, newId, format
 import { fetchICal, parseICal, mergeBlocksChecked, isOwnerBlockSummary } from '../core/ical.js';
 import { publishSnapshotBranch, fetchBranchFileText, dispatchRepoEvent } from '../core/github.js';
 import { AIRBNB_CLEANING_FEE } from '../core/config.js';
-import { feeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, weekendFactor, isWeekendNight, leadDays, isLastMinute, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
-import { growthFor, selectPools, netOfDeductions, OWN_YEAR_NIGHTS, LONG_STAY_NIGHTS, LONG_STAY_WEIGHT } from '../core/pricing-model.js';
+import { feeSettings, propertyFeeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, weekendFactor, isWeekendNight, leadDays, isLastMinute, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
+import { growthFor, selectPools, netOfDeductions, finishedNights, OWN_YEAR_NIGHTS, LONG_STAY_NIGHTS, LONG_STAY_WEIGHT } from '../core/pricing-model.js';
 import { buildAirbnbList, rowStatus } from '../core/airbnb-list.js';
 import { openPaymentForm } from './payments.js';
 import { todayYmd, addDaysYmd, addMonthsYmd } from '../core/dates.js';
@@ -142,6 +142,8 @@ function historicNightMap(propertyId) {
   return memoGet(_histCache(), propertyId, () => buildHistoricNightMap(propertyId));
 }
 
+const feesFor = propertyId => propertyFeeSettings(state.db.settings?.airbnb, byId('properties', propertyId));
+
 function buildHistoricNightMap(propertyId) {
   const map = new Map();
   const rawBookings = paymentsOfProperty(propertyId).filter(p =>
@@ -195,7 +197,7 @@ function buildHistoricNightMap(propertyId) {
     bookings.some(o => o.confirmationCode !== b.confirmationCode && o.source === 'airbnb' && staysOverlap(b._ci, b._co, o._ci, o._co))));
   bookings.sort((a, b) => (cutShort.has(b) ? 1 : 0) - (cutShort.has(a) ? 1 : 0));
 
-  const fs = feeSettings(state.db.settings?.airbnb);
+  const fs = feesFor(propertyId);
   for (const booking of bookings) {
     const ci = booking._ci, co = booking._co;
     const taken = deductions.get(booking.confirmationCode);
@@ -251,8 +253,9 @@ function buildHistoricNightMap(propertyId) {
 function buildSuggester(histMap, prop = null) {
   const byYearMonth = new Map();
   const all = [];
-  const fs = feeSettings(state.db.settings?.airbnb);
-  for (const [date, info] of histMap) {
+  const fs = propertyFeeSettings(state.db.settings?.airbnb, prop);
+  const learnFrom = state.db.settings?.airbnb?.fixedPrices === true ? finishedNights(histMap, thisMonth()) : histMap;
+  for (const [date, info] of learnFrom) {
     if (!(info.learnW > 0)) continue;           // direct bookings aren't learnt from
     const ym = date.slice(0, 7);
     const wf = weekendFactor(date, fs);
@@ -398,7 +401,7 @@ function buildPricedSuggester(propertyId, histMap) {
     const extras = [];
     const sp = specialDateFor(date, specials);
     if (sp) { rate *= 1 + sp.pct / 100; extras.push(`${sp.label} ${sp.pct > 0 ? '+' : '−'}${Math.abs(sp.pct)}%`); }
-    if (gapPct > 0 && gapMax > 0 && date >= today) {
+    if (!ss.fixed && gapPct > 0 && gapMax > 0 && date >= today) {
       if (!unavailable) unavailable = new Set([...histMap.keys(), ...blockedDateSet(propertyId)]);
       const run = gapRunLength(date, unavailable, gapMax);
       if (run) { rate *= 1 - gapPct / 100; extras.push(`Gap night −${gapPct}% (${run}-night gap between bookings)`); }
@@ -1113,7 +1116,7 @@ export function buildRatesFeed(propertyId, horizonDays = FEED_HORIZON_DAYS) {
   // fee model on top (host fee taken from the price, + tax; + the guest fee
   // under the old split model) — js/core/airbnb-fees.js.
   const af         = state.db.settings?.airbnb || {};
-  const fs         = feeSettings(af);
+  const fs         = propertyFeeSettings(af, byId('properties', propertyId));
   const cleanFee   = af.cleaningFee     != null ? af.cleaningFee     : AIRBNB_CLEANING_FEE;
   const globalDisc = af.globalDiscountPct || 0;
 
@@ -1413,7 +1416,9 @@ function build() {
   };
   syncStratSel();
   propSel.addEventListener('change', syncStratSel);
-  bar.appendChild(stratSel);
+  bar.appendChild(strategySettings(state.db.settings?.airbnb).fixed
+    ? el('span', { style: 'font-size:12px;color:var(--text-muted)', title: 'Change in Settings → Short-term rentals → Pricing & strategy' }, 'Fixed prices: dynamic pricing is off')
+    : stratSel);
   // Per-property price limits: suggestions never go below / above these.
   const limitI = ph => input({ type: 'number', min: '0', step: '1', placeholder: ph, style: 'width:64px' });
   const minI = limitI('min'), maxI = limitI('max');
@@ -1459,6 +1464,26 @@ function build() {
   };
   syncGrowth();
   propSel.addEventListener('change', syncGrowth);
+  // Per-property Fri/Sat uplift; empty = the one in Settings.
+  const wkndI = input({ type: 'number', min: '0', max: '100', step: '1', style: 'width:64px' });
+  const syncWeekend = () => {
+    const p = byId('properties', _propId);
+    wkndI.placeholder = String(feeSettings(state.db.settings?.airbnb).weekendUpliftPct);
+    wkndI.value = p?.weekendUpliftPct != null ? String(p.weekendUpliftPct) : '';
+  };
+  wkndI.onchange = () => {
+    const p = byId('properties', _propId);
+    if (!p) return;
+    const v = parseFloat(wkndI.value);
+    const weekendUpliftPct = Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : null;
+    if ((p.weekendUpliftPct ?? null) === weekendUpliftPct) return;
+    upsert('properties', { ...p, weekendUpliftPct });
+    toast(`Weekend uplift for ${p.name}: ${weekendUpliftPct == null ? 'as in Settings' : `${weekendUpliftPct}%`}`, 'success');
+    setTimeout(rerender, 150);
+  };
+  syncWeekend();
+  propSel.addEventListener('change', syncWeekend);
+  bar.appendChild(el('label', { style: 'display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted)', title: 'Added on Friday and Saturday nights for this property. Empty = the figure in Settings.' }, 'Weekend %', wkndI));
   bar.appendChild(el('label', { style: 'display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted)', title: "How much last year's prices are raised per year. Empty = measured from this property's history (0–8%)." }, 'Growth %', growI));
   bar.appendChild(sitePriceBtn);
   bar.appendChild(publishBtn);
@@ -1541,7 +1566,7 @@ function shiftMonth(anchor, delta) {
 let _listOpen = true;
 function renderAirbnbList(host, { propertyId, suggest, ccy, onRerender, onMonth }) {
   host.innerHTML = '';
-  const fs = feeSettings(state.db.settings?.airbnb);
+  const fs = feesFor(propertyId);
   const targets = new Map();
   const targetOf = ym => {
     if (!targets.has(ym)) targets.set(ym, getConfirmedTarget(propertyId, ym));
@@ -1637,7 +1662,7 @@ function renderKpis(row, { histMap, suggest, blocked, year, month1, ccy, propert
   );
   const money = v => (v != null ? formatMoney(Math.round(v), ccy, { maxFrac: 0 }) : '—');
   const af = state.db.settings?.airbnb || {};
-  const fs = feeSettings(af);
+  const fs = feesFor(propertyId);
   // The rate to set: the confirmed target (weekday), else the month's average suggestion.
   const rateBase = confirmed ? confirmed.targetADR : avgSugg;
   const disc = confirmed?.discountPct != null ? confirmed.discountPct : (af.globalDiscountPct || 0);
@@ -1659,7 +1684,7 @@ function renderKpis(row, { histMap, suggest, blocked, year, month1, ccy, propert
 
 // ── Calendar grid ───────────────────────────────────────────────────────────
 function renderCalendar(card, { histMap, suggest, blocked, blockInfo, year, month1, ccy, minR, maxR, propertyId, onAutoRefresh }) {
-  const fs = feeSettings(state.db.settings?.airbnb);
+  const fs = feesFor(propertyId);
   card.innerHTML = '';
   const mo  = String(month1).padStart(2, '0');
   const dim = daysInMonth(year, month1);
@@ -1908,10 +1933,10 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
       if (hist.cleaningFee != null) body.appendChild(row('of which cleaning fee (as charged)', fmt(hist.cleaningFee, hist.currency), true));
       body.appendChild(section('Formula'));
       const clean = hist.cleaningFee || 0;
-      if (hist.feeModel === 'split' && feeSettings(state.db.settings?.airbnb).feeProtect !== 'guest') {
+      if (hist.feeModel === 'split' && feesFor(propertyId).feeProtect !== 'guest') {
         body.appendChild(row('Airbnb daily rate (pays you the same after today\'s fee)', fmt(hist.rate, hist.currency)));
       } else if (hist.feeModel === 'split') {
-        const fs = feeSettings(state.db.settings?.airbnb);
+        const fs = feesFor(propertyId);
         const g = (1 + fs.guestFeePct / 100).toFixed(2);
         if (fs.cleaningStrategy === 'raise') body.appendChild(row('Airbnb daily rate', `(${fmt(hist.gross, hist.currency)} − ${fmt(clean, hist.currency)} cleaning) ÷ ${hist.nights} × ${g} old guest fee = ${fmt(hist.rate, hist.currency)}`));
         else {
@@ -1969,7 +1994,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
       const mo1 = Number(date.slice(5, 7));
       const box = el('div', { style: 'margin:8px 0;padding:8px 10px;border-radius:6px;background:rgba(99,102,241,0.10);border-left:3px solid #6366f1;font-size:12px' });
       box.appendChild(el('div', { style: 'font-weight:700;color:var(--text);margin-bottom:2px' },
-        `Published rate: ${fmt(target.targetADR * weekendFactor(date, feeSettings(state.db.settings?.airbnb)))}${isWeekendNight(date) && feeSettings(state.db.settings?.airbnb).weekendUpliftPct ? ' (weekend uplift included)' : ''}`));
+        `Published rate: ${fmt(target.targetADR * weekendFactor(date, feesFor(propertyId)))}${isWeekendNight(date) && feesFor(propertyId).weekendUpliftPct ? ' (weekend uplift included)' : ''}`));
       box.appendChild(el('div', { style: 'color:var(--text-muted)' },
         `Confirmed ADR target for ${MONTHS[mo1 - 1]} ${date.slice(0, 4)} — this overrides the suggestion below and is the rate sent to the daily-rate feed.`));
       body.appendChild(box);
@@ -1978,7 +2003,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
     if (s) {
       // ── At a glance: the rate and why, in a few lines; the full working is
       // folded into "How it's calculated" below.
-      const fs = feeSettings(state.db.settings?.airbnb);
+      const fs = feesFor(propertyId);
       const mon = MONTHS[Number(date.slice(5, 7)) - 1], yr = date.slice(0, 4);
       const cur = s.pools.find(p => p.yearsAgo === 0), priors = s.pools.filter(p => p.yearsAgo > 0);
       const nightsTxt = n => `${n} night${n !== 1 ? 's' : ''}`;
@@ -2094,7 +2119,7 @@ function openDayDetail(date, { hist, isBlocked, blockInfo, suggest, ccy, target,
       {
         // Suggestions are payouts per night, learnt from old- and new-fee
         // bookings alike; this is the price that pays that out today.
-        const fs = feeSettings(state.db.settings?.airbnb);
+        const fs = feesFor(propertyId);
         if (s.weekendUpliftPct) more.appendChild(row(`Weekend uplift (Fri/Sat)`, `${fmt(s.weekdayRate)} weekday + ${s.weekendUpliftPct}%`, true));
         if (s.growthPct) more.appendChild(row('Yearly growth applied to past years', `+${s.growthPct}%/yr`, true));
         more.appendChild(row(`You'd receive (after Airbnb's ${fs.hostOnly ? fs.hostFeePct : fs.splitHostFeePct}% fee)`, fmt(payoutForRate(s.rate, fs)), true));
@@ -2250,7 +2275,7 @@ function renderAnalysis(container, { propertyId, year, month1, ccy, onRerender }
   inner.appendChild(renderYearComparisonTable(occData, month1, ccy));
 
   inner.appendChild(renderTrendChart(monthStats, anchor, confirmed, ccy));
-  inner.appendChild(renderInsights({ monthStats, anchor, currentStats, recommendedADR, confirmed, ccy }));
+  inner.appendChild(renderInsights({ monthStats, anchor, currentStats, recommendedADR, confirmed, ccy, propertyId }));
   inner.appendChild(renderADRTargetForm({ propertyId, anchor, recommendedADR, confirmed, ccy, onRerender }));
 
   container.appendChild(card);
@@ -2356,7 +2381,7 @@ function renderTrendChart(monthStats, anchor, confirmed, ccy) {
   return wrap;
 }
 
-function renderInsights({ monthStats, anchor, currentStats, recommendedADR, confirmed, ccy }) {
+function renderInsights({ monthStats, anchor, currentStats, recommendedADR, confirmed, ccy, propertyId }) {
   const insights = [];
   const fmt = v => formatMoney(v, ccy, { maxFrac: 0 });
   const mo1 = Number(anchor.slice(5, 7));
@@ -2406,7 +2431,7 @@ function renderInsights({ monthStats, anchor, currentStats, recommendedADR, conf
     const adj = confirmed.adjustmentPct ? ` (${confirmed.adjustmentPct > 0 ? '+' : ''}${confirmed.adjustmentPct}% adjustment)` : '';
     insights.push({ text: `Confirmed target for ${MONTHS[mo1 - 1]} ${yr}: ${fmt(confirmed.targetADR)}${adj} — will be used when publishing the rate feed`, color: '#6366f1' });
   } else if (recommendedADR) {
-    insights.push({ text: `Recommended Airbnb rate: ${fmt(recommendedADR)} per weekday night excl. cleaning (${MONTHS[mo1 - 1]}: last year plus yearly growth, old-fee bookings adjusted)${feeSettings(state.db.settings?.airbnb).weekendUpliftPct ? ` · Fri/Sat +${feeSettings(state.db.settings?.airbnb).weekendUpliftPct}%` : ''} — approve or override below`, color: '#6366f1' });
+    insights.push({ text: `Recommended Airbnb rate: ${fmt(recommendedADR)} per weekday night excl. cleaning (${MONTHS[mo1 - 1]}: last year plus yearly growth, old-fee bookings adjusted)${feesFor(propertyId).weekendUpliftPct ? ` · Fri/Sat +${feesFor(propertyId).weekendUpliftPct}%` : ''} — approve or override below`, color: '#6366f1' });
   }
 
   if (!insights.length) return el('div', {});
@@ -2521,7 +2546,7 @@ function renderADRTargetForm({ propertyId, anchor, recommendedADR, confirmed, cc
 
   const discArrow2 = el('div', { style: 'font-size:18px;color:var(--text-muted);padding-bottom:6px;line-height:1' }, '→');
 
-  const fs = feeSettings(state.db.settings?.airbnb);
+  const fs = feesFor(propertyId);
 
   const guestPriceWrap = el('div', {});
   guestPriceWrap.appendChild(el('div', { style: 'font-size:11px;color:var(--text-muted);margin-bottom:4px' },
@@ -2578,6 +2603,7 @@ function renderADRTargetForm({ propertyId, anchor, recommendedADR, confirmed, cc
     // Folded away unless this month has its own, so the page shows one picker.
     const box = el('details', { style: 'margin-bottom:12px;font-size:12px' });
     box.open = !!cur;
+    box.hidden = ss.fixed;
     box.appendChild(el('summary', { style: 'cursor:pointer;color:var(--accent,#6366f1);padding:4px 0' },
       cur ? `${monthName} has its own strategy` : `Use a different strategy for ${monthName} only`));
     const sel = select([{ value: '', label: `Same as ${inherited}` }, ...STRATEGIES.map(k => ({ value: k, label: STRATEGY_LABEL[k] }))], cur?.strategy || '');

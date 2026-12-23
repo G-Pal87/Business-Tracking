@@ -1789,6 +1789,12 @@ function buildStrSettingsCards() {
     { value: 'balanced', label: 'Balanced — the suggestion as it is' },
     { value: 'maximise', label: 'Maximise rate — above the suggestion' }
   ], ssCur.strategy);
+  const fixedC = el('input', { type: 'checkbox' });
+  fixedC.checked = af.fixedPrices === true;
+  secPricing.appendChild(formRow('Dynamic pricing',
+    el('label', { style: 'display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer' }, fixedC,
+      'Turn it off (fixed prices)'),
+    'Prices ignore booking pace, last-minute and gap nights, and every strategy choice. They learn from finished months only, so new bookings don\'t move them. Weekend uplift, special dates, limits and your confirmed targets still apply.'));
   secPricing.appendChild(formRow('Pricing strategy', stratS, 'Applied to the suggested rates (not to confirmed monthly targets). A property or a single month can use a different one — set in STR Daily Rates; the month wins over the property, the property over this.'));
   const fillI = pctInput(af.fillPct, STRATEGY_DEFAULTS.fillPct, { min: '0', max: '50' });
   const maxI  = pctInput(af.maximisePct, STRATEGY_DEFAULTS.maximisePct, { min: '0', max: '100' });
@@ -1926,6 +1932,7 @@ function buildStrSettingsCards() {
       vatPct:            vatI.value === '' ? DEFAULT_VAT_PCT : vat,
       weekendUpliftPct:  weekendI.value === '' ? DEFAULT_WEEKEND_UPLIFT_PCT : weekend,
       growthPct:         growthI.value === '' ? DEFAULT_GROWTH_PCT : growth,
+      fixedPrices:       fixedC.checked,
       pricingStrategy:   stratS.value,
       fillPct:           pv(fillI, STRATEGY_DEFAULTS.fillPct),
       maximisePct:       pv(maxI, STRATEGY_DEFAULTS.maximisePct),

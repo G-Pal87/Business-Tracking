@@ -6,7 +6,7 @@ const ss = ps.strategySettings({});
 const near = (a, b, eps = 0.001) => assert.ok(Math.abs(a - b) < eps, `${a} ≉ ${b}`);
 
 test('defaults: Auto, fill −10%, maximise +10%, cap ±15%, last-minute 7 days measured (10% fallback)', () => {
-  assert.deepEqual(ss, { strategy: 'auto', fillPct: 10, maximisePct: 10, capPct: 15, lmDays: 7, lmMode: 'measured', lmPct: 10 });
+  assert.deepEqual(ss, { fixed: false, strategy: 'auto', fillPct: 10, maximisePct: 10, capPct: 15, lmDays: 7, lmMode: 'measured', lmPct: 10 });
   assert.equal(ps.strategySettings({ pricingStrategy: 'bogus' }).strategy, 'auto');
   assert.equal(ps.strategySettings({ pricingStrategy: 'fill', fillPct: '12', lastMinuteMode: 'fixed' }).fillPct, 12);
 });

@@ -5,7 +5,7 @@ import { state } from '../core/state.js';
 import { formatEUR, toEUR, listActive, listActivePayments, byId, isReservationNight, companyPropIds, isCompanyRecord, derivedCache, memoGet } from '../core/data.js';
 import { todayYmd, addDaysYmd, parseYmd, utcYmd, diffDaysYmd } from '../core/dates.js';
 import { isOwnerBlockSummary } from '../core/ical.js';
-import { feeSettings, targetBase, payoutForRate, weekendFactor } from '../core/airbnb-fees.js';
+import { feeSettings, propertyFeeSettings, targetBase, payoutForRate, weekendFactor } from '../core/airbnb-fees.js';
 import { strSuggestedRateFn } from './str-rates.js';
 import {
   createFilterState, getCurrentPeriodRange, getComparisonRange,
@@ -372,7 +372,7 @@ export function makeRateForNight(propId) {   // (exported for tests)
       // the published direct price is that minus the discount; an Airbnb
       // night at it pays out the rate minus Airbnb's fee — kept on the same
       // payout footing as the achieved revenue it's compared with.
-      const fs = feeSettings(state.db.settings?.airbnb);
+      const fs = propertyFeeSettings(state.db.settings?.airbnb, byId('properties', propId));
       const rate = (targetBase(t, fs) || 0) * weekendFactor(date, fs);
       const disc = (t.discountPct != null ? t.discountPct : globalDisc) / 100;
       return toEUR(applyDiscount ? rate * (1 - disc) : payoutForRate(rate, fs), ccy, date);

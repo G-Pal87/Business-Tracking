@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildAirbnbList, rowStatus } from '../../js/core/airbnb-list.js';
+import { strategySettings, resolveStrategy } from '../../js/core/pricing-strategy.js';
+import { propertyFeeSettings } from '../../js/core/airbnb-fees.js';
+import { finishedNights } from '../../js/core/pricing-model.js';
 
 const isWe = d => [5, 6].includes(new Date(`${d}T00:00:00Z`).getUTCDay());
 const priceOf = date => {
@@ -34,4 +37,25 @@ test('status follows what was entered', () => {
   assert.equal(rowStatus(row, { wd: 61, we: 66 }), 'entered');
   assert.equal(rowStatus(row, { wd: 55, we: 66 }), 'changed');
   assert.equal(rowStatus({ wd: 60, we: null }, { wd: 60, we: 66 }), 'entered');
+});
+
+test('fixed prices override every strategy choice', () => {
+  const ss = strategySettings({ fixedPrices: true, pricingStrategy: 'auto' });
+  const prop = { pricingStrategy: 'maximise', monthStrategies: { '2027-01': { strategy: 'fill' } } };
+  assert.equal(ss.strategy, 'balanced');
+  assert.equal(resolveStrategy(ss, prop, '2027-01').strategy, 'balanced');
+  assert.equal(resolveStrategy(strategySettings({}), prop, '2027-01').strategy, 'fill');
+});
+
+test('fixed prices learn from finished months only', () => {
+  const nights = new Map([['2025-12-01', { learnW: 1 }], ['2026-12-28', { learnW: 1 }]]);
+  assert.deepEqual([...finishedNights(nights, '2026-12').keys()], ['2025-12-01']);
+  assert.equal(finishedNights(nights, '2025-12').size, 2);
+});
+
+test('a property can have its own weekend uplift, including none', () => {
+  const af = { weekendUpliftPct: 10 };
+  assert.equal(propertyFeeSettings(af, {}).weekendUpliftPct, 10);
+  assert.equal(propertyFeeSettings(af, { weekendUpliftPct: 25 }).weekendUpliftPct, 25);
+  assert.equal(propertyFeeSettings(af, { weekendUpliftPct: 0 }).weekendUpliftPct, 0);
 });
