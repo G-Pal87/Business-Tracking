@@ -1721,8 +1721,11 @@ function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender,
       toggle.setAttribute('aria-expanded', String(editing));
       action.push(toggle);
     }
+    // How much yearly growth this row's price carries (none on your own price).
+    const g = own ? null : suggest(r.from)?.growthPct;
+    const growthNote = own ? 'no growth added' : g == null ? '' : g ? `includes ${g > 0 ? '+' : ''}${g}% growth` : 'no growth';
     box.appendChild(el('div', { class: `str-row${status === 'entered' ? ' is-done' : ''}` },
-      el('div', { class: 'str-dates' }, name), el('div', { class: 'str-price' }, money(r.wd)),
+      el('div', { class: 'str-dates' }, name, el('div', { class: 'str-growth' }, growthNote)), el('div', { class: 'str-price' }, money(r.wd)),
       el('div', { class: 'str-price' }, money(r.we)),
       el('div', { class: 'str-pct' }, r.type === 'month' && !own
         ? pctInput(prop?.monthAdjustPct?.[r.ym], String(prop?.priceAdjustPct ?? 0), `Percentage change for ${mon}`, r.ym) : null),
