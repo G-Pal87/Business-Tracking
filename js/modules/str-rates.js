@@ -2575,8 +2575,11 @@ function renderADRTargetForm({ propertyId, anchor, recommendedADR, confirmed, cc
     const ss = strategySettings(state.db.settings?.airbnb);
     const cur = prop?.monthStrategies?.[anchor] || null;
     const inherited = prop?.pricingStrategy ? `property: ${STRATEGY_LABEL[prop.pricingStrategy]}` : `global: ${STRATEGY_LABEL[ss.strategy]}`;
-    const box = el('div', { style: 'margin-bottom:12px;padding:10px 12px;border-radius:6px;background:var(--bg-alt,rgba(0,0,0,.04));border:1px solid var(--border)' });
-    box.appendChild(el('div', { style: 'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted);margin-bottom:8px' }, `Pricing strategy — ${monthName}`));
+    // Folded away unless this month has its own, so the page shows one picker.
+    const box = el('details', { style: 'margin-bottom:12px;font-size:12px' });
+    box.open = !!cur;
+    box.appendChild(el('summary', { style: 'cursor:pointer;color:var(--accent,#6366f1);padding:4px 0' },
+      cur ? `${monthName} has its own strategy` : `Use a different strategy for ${monthName} only`));
     const sel = select([{ value: '', label: `Same as ${inherited}` }, ...STRATEGIES.map(k => ({ value: k, label: STRATEGY_LABEL[k] }))], cur?.strategy || '');
     sel.style.maxWidth = '230px';
     const pctI = input({ value: cur?.pct != null ? String(cur.pct) : '', type: 'number', min: '0', max: '100', step: '1', style: 'width:80px' });
