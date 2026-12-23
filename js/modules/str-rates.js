@@ -508,7 +508,7 @@ function buildMonthlyStats(propertyId, anchor, numMonths = 12, histMap = histori
 
 // ── Occupancy × ADR by year (for a given calendar month) ─────────────────────
 // Returns one row per year that has bookings in that month.
-function buildOccupancyByYear(propertyId, month1, histMap = historicNightMap(propertyId)) {
+function buildOccupancyByYear(propertyId, month1, histMap = historicNightMap(propertyId), year = null) {
   const mo = String(month1).padStart(2, '0');
   const byYear = new Map();
   for (const [d, info] of histMap) {
@@ -518,6 +518,8 @@ function buildOccupancyByYear(propertyId, month1, histMap = historicNightMap(pro
     const b = byYear.get(yr);
     b.nights++; b.adrSum += (info.adr || info.rate || 0); b.netSum += (info.rate || info.adr || 0);
   }
+  // The year being looked at is listed even before it has a booking.
+  if (year && byYear.size && !byYear.has(String(year))) byYear.set(String(year), { adrSum: 0, netSum: 0, nights: 0 });
   return [...byYear.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([yr, b]) => ({
@@ -2313,7 +2315,7 @@ function renderAnalysis(container, targetHost, { propertyId, year, month1, ccy, 
 
   inner.appendChild(el('div', { style: 'font-size:14px;font-weight:700;margin-bottom:14px' }, 'ADR Analysis'));
 
-  const occData = buildOccupancyByYear(propertyId, month1, histMap);
+  const occData = buildOccupancyByYear(propertyId, month1, histMap, year);
   inner.appendChild(el('div', { style: 'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted);margin-bottom:8px' }, `${MONTHS[month1 - 1]} — Year over Year`));
   inner.appendChild(renderYearComparisonTable(occData, month1, ccy));
 
