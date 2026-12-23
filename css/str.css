@@ -58,6 +58,20 @@
 .str-check { border: 0; background: none; padding: 0; margin-bottom: 12px; cursor: pointer; font: inherit; font-size: 13px; color: var(--text-muted); }
 .str-check:hover { color: var(--text); text-decoration: underline; }
 
+/* Year comparison: a class, not an inline grid, so phones don't stack it. */
+.str-yr { display: grid; grid-template-columns: 44px minmax(0, 1fr) 64px 88px 56px; gap: 8px; align-items: center; }
+
 @media (max-width: 600px) {
-  .str-status { flex: 1 1 100%; justify-content: flex-start; }
+  .str-head .select { max-width: none; width: 100%; }
+  /* Name on its own line; prices and the tick button share the next one. */
+  .str-dates { flex: 1 1 100%; }
+  .str-price { text-align: left; }
+  .str-status { flex: 1 1 0; min-width: 0; }
+  .str-cols .str-dates, .str-cols .str-status { display: none; }
+  .str-list-head, .str-row { padding-left: 14px; padding-right: 14px; }
+  .str-list > .fx-hint { padding-left: 14px; padding-right: 14px; }
+  .str-month { flex-wrap: wrap; justify-content: center; }
+  .str-month strong { min-width: 0; flex: 1; }
+  .str-month .muted { flex: 1 1 100%; margin: 0; text-align: center; }
+  .str-yr { grid-template-columns: 38px minmax(0, 1fr) 40px 54px 34px; gap: 6px; }
 }

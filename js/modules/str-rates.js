@@ -552,9 +552,8 @@ function renderYearComparisonTable(data, month1, ccy) {
   const maxRev = Math.max(...data.map(d => d.revenue || 0), 1);
 
   // Header
-  const COLS = 'auto 1fr 64px 88px 56px';
-  const hdr = el('div', { style: `display:grid;grid-template-columns:${COLS};gap:8px;padding:0 10px 6px;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)` });
-  for (const h of ['Year', 'Occupancy', 'ADR', 'Revenue', 'Nights']) hdr.appendChild(el('div', {}, h));
+  const hdr = el('div', { class: 'str-yr', style: `padding:0 10px 6px;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-muted)` });
+  for (const h of ['Year', 'Booked', 'ADR', 'Revenue', 'Nights']) hdr.appendChild(el('div', {}, h));
   wrap.appendChild(hdr);
 
   // Data rows
@@ -565,7 +564,7 @@ function renderYearComparisonTable(data, month1, ccy) {
     const rowBg     = d.year === curYr ? 'background:rgba(99,102,241,0.06);' : '';
     const muted     = isPartial ? 'opacity:0.7;' : '';
 
-    const row = el('div', { style: `display:grid;grid-template-columns:${COLS};gap:8px;align-items:center;padding:7px 10px;border-radius:6px;margin-bottom:3px;${rowBg}${muted}` });
+    const row = el('div', { class: 'str-yr', style: `padding:7px 10px;border-radius:6px;margin-bottom:3px;${rowBg}${muted}` });
 
     // Year
     row.appendChild(el('div', { style: `font-size:13px;font-weight:${d.year === curYr ? '700' : '500'};color:var(--text)` },
