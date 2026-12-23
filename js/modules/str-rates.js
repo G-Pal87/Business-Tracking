@@ -1585,7 +1585,7 @@ function build() {
     }
 
     renderGapBanner(gapBanner, _propId, rerender);
-    renderAirbnbList(listEl, { propertyId: _propId, suggest, ccy, onRerender: rerender, onMonth: ym => {
+    renderAirbnbList(listEl, { propertyId: _propId, histMap, suggest, ccy, onRerender: rerender, onMonth: ym => {
       _anchor = ym; showView('calendar'); rerender();
     } });
     monthInfo.textContent = renderKpis(kpiRow, moreKpis, { histMap, suggest, blocked, year, month1, ccy, propertyId: _propId });
@@ -1619,7 +1619,8 @@ function shiftMonth(anchor, delta) {
 // The next 12 months as the prices to type into Airbnb. What was typed is
 // remembered on the property, so a later change in the suggestion shows up.
 let _listAll = false;
-function renderAirbnbList(host, { propertyId, suggest, ccy, onRerender, onMonth }) {
+let _listEdit = null;   // "propertyId|YYYY-MM" whose target box is open
+function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender, onMonth }) {
   host.innerHTML = '';
   const fs = feesFor(propertyId);
   const targets = new Map();
@@ -1678,9 +1679,22 @@ function renderAirbnbList(host, { propertyId, suggest, ccy, onRerender, onMonth 
       : status === 'todo' ? [button('Mark entered', { variant: 'sm', onClick: mark })]
       : status === 'entered' ? [el('span', { class: 'str-done' }, '✓ Entered'), button('Undo', { variant: 'sm ghost', onClick: () => save(r.key, null) })]
       : [el('span', { class: 'str-moved' }, `Was ${money(was.wd)} / ${money(was.we)}`), button('Mark entered', { variant: 'sm primary', onClick: mark })];
+    // The month's own target box, the same one as on the Calendar view.
+    const editKey = `${propertyId}|${r.ym}`;
+    const editing = r.type === 'month' && _listEdit === editKey;
+    if (r.type === 'month') {
+      const toggle = button(editing ? 'Close' : 'Set price', { variant: 'sm ghost', onClick: () => { _listEdit = editing ? null : editKey; onRerender(); } });
+      toggle.setAttribute('aria-expanded', String(editing));
+      action.push(toggle);
+    }
     box.appendChild(el('div', { class: `str-row${status === 'entered' ? ' is-done' : ''}` },
       el('div', { class: 'str-dates' }, name), el('div', { class: 'str-price' }, money(r.wd)),
       el('div', { class: 'str-price' }, money(r.we)), el('div', { class: 'str-status' }, ...action)));
+    if (editing) {
+      const [year, month1] = r.ym.split('-').map(Number);
+      box.appendChild(el('div', { class: 'str-edit' }, renderADRTargetForm({ propertyId, anchor: r.ym,
+        recommendedADR: computeRecommendedADR(propertyId, month1, histMap, year), confirmed: targetOf(r.ym), ccy, onRerender })));
+    }
   }
   box.appendChild(el('button', { type: 'button', class: 'str-more', onClick: () => { _listAll = !_listAll; onRerender(); } },
     _listAll ? 'Show the next 3 months only' : 'Show all 12 months'));

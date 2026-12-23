@@ -49,7 +49,7 @@
 .str-dates button:hover { color: var(--accent); }
 .str-price { flex: 0 0 64px; font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }
 .str-cols .str-price { font-size: 11px; font-weight: 600; }
-.str-status { flex: 0 0 180px; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
+.str-status { flex: 0 0 240px; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
 .str-done { color: var(--success); font-weight: 600; }
 .str-moved { color: var(--warning); font-size: 12px; }
 .str-row.is-done .str-price, .str-row.is-done .str-dates button { opacity: 0.55; }
@@ -61,7 +61,10 @@
 /* Year comparison: a class, not an inline grid, so phones don't stack it. */
 .str-yr { display: grid; grid-template-columns: 44px minmax(0, 1fr) 64px 88px 56px; gap: 8px; align-items: center; }
 
+.str-edit { padding: 16px 20px; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--accent) 4%, transparent); }
+
 @media (max-width: 600px) {
+  .str-edit { padding: 14px; }
   .str-head .select { max-width: none; width: 100%; }
   /* Name on its own line; prices and the tick button share the next one. */
   .str-dates { flex: 1 1 100%; }
