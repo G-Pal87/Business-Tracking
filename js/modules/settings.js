@@ -12,7 +12,7 @@ import { redactForDebug } from '../core/redact.js';
 import { downloadBytes, fmtFileSize, MAX_UPLOAD_BYTES, storagePathWithExt } from '../core/files.js';
 import { patchSettings, upsert, softDelete, listActive, byId, newId, formatMoney, listDeletedRecords, restoreRecord, permanentlyDeleteRecord, restoreRecords, permanentlyDeleteRecords, purgeDeletedRecords, reapplyRuleToAllPayments, runAllReservationExpenseRules, formatRuleConflictWarning, activityLogEnabled, setActivityLogEnabled, clearActivityLog, ACTIVITY_COLLECTION } from '../core/data.js';
 import { setDb } from '../core/state.js';
-import { CURRENCIES, SERVICE_UNITS, STREAMS, SERVICE_STREAMS, EXPENSE_CATEGORIES, AIRBNB_GUEST_FEE_PCT, AIRBNB_TAX_PCT, AIRBNB_CLEANING_FEE } from '../core/config.js';
+import { CURRENCIES, SERVICE_UNITS, STREAMS, SERVICE_STREAMS, EXPENSE_CATEGORIES, AIRBNB_TAX_PCT, AIRBNB_CLEANING_FEE } from '../core/config.js';
 import { strategySettings, STRATEGY_LABEL, DEFAULTS as STRATEGY_DEFAULTS } from '../core/pricing-strategy.js';
 import { feeSettings, DEFAULT_HOST_FEE_BASE_PCT, DEFAULT_VAT_PCT, DEFAULT_WEEKEND_UPLIFT_PCT, DEFAULT_GROWTH_PCT } from '../core/airbnb-fees.js';
 import { PDF_TEMPLATES } from '../core/pdf.js';
@@ -88,7 +88,7 @@ function wireCollapsible(key, header, body, chevron, onFirstOpen = null) {
 // isn't listed falls into the last tab, so a new card is never lost.
 const SETTINGS_TABS = [
   { id: 'business', label: 'Business',            keys: ['business-info', 'service-catalog', 'huf-eur-rates', 'reservation-expense-rules'] },
-  { id: 'str',      label: 'Short-term rentals',  keys: ['str-fees', 'str-pricing', 'str-special', 'str-website', 'str-calendar'] },
+  { id: 'str',      label: 'Short-term rentals',  keys: ['str-pricing', 'str-fees', 'str-website'] },
   { id: 'security', label: 'Security & devices',  keys: ['encryption', 'devices'] },
   { id: 'data',     label: 'Data & sync',         keys: ['github', 'sync-conflicts', 'trash', 'activity-log', 'repository-maintenance', 'debugExport', 'data'] }
 ];
@@ -1742,22 +1742,16 @@ function buildStrSettingsCards() {
     wireCollapsible(key, header, body, chevron);
     return { card, body };
   };
-  const fees     = section('str-fees', 'Airbnb fees', 'What Airbnb takes from you and adds for the guest, and the cleaning fee.');
-  const pricing  = section('str-pricing', 'Pricing & strategy', 'How STR Daily Rates turns past prices into suggested rates.');
-  const special  = section('str-special', 'Special dates & gap nights', 'Day-by-day adjustments to the suggested rate.');
-  const website  = section('str-website', 'Website', 'What the public website shows.');
-  const calendar = section('str-calendar', 'Calendar', 'Airbnb calendar sync.');
-  const all = [fees, pricing, special, website, calendar];
-  const secFees = fees.body, secPricing = pricing.body, secSpecial = special.body, secWebsite = website.body, secCal = calendar.body;
+  const pricing  = section('str-pricing', 'Pricing', 'How STR Daily Rates turns past prices into suggested rates.');
+  const fees     = section('str-fees', 'Fees', 'What Airbnb keeps, tax and the cleaning fee.');
+  const website  = section('str-website', 'Website & calendar', 'What the public website shows, and the Airbnb calendar.');
+  const all = [pricing, fees, website];
+  const secFees = fees.body, secPricing = pricing.body, secSpecial = pricing.body, secWebsite = website.body, secCal = website.body;
 
   secFees.appendChild(el('div', { class: 'settings-section-intro' },
-    'Since 13 Oct 2026 Airbnb takes one host-only fee (15.5% + VAT) out of your price and adds no guest fee; ' +
-    'reservations booked before that keep the old split fee (3% + VAT for you, the guest fee below on top for the guest). ' +
-    'STR Daily Rates recommends the Airbnb daily rate to set: old bookings are converted as chosen under "Old-fee prices should keep", ' +
-    'so both kinds blend on one scale. The website price is that rate minus your discount.'));
+    'Airbnb takes one host-only fee (15.5% + VAT) out of your price and adds no guest fee. ' +
+    'Bookings made before 13 Oct 2026 are converted automatically, so that you receive the same.'));
 
-  const modelS = select([{ value: 'host_only', label: 'Host-only fee (from 13 Oct 2026)' }, { value: 'split', label: 'Old split fee (host + guest fee)' }],
-    af.feeModel === 'split' ? 'split' : 'host_only');
   const pctInput = (v, d, attrs = {}) => input({ value: v != null ? v : d, type: 'number', step: '0.1', placeholder: String(d), ...attrs });
   const hostI = pctInput(af.hostFeeBasePct, DEFAULT_HOST_FEE_BASE_PCT);
   const vatI  = pctInput(af.vatPct, DEFAULT_VAT_PCT);
@@ -1767,7 +1761,6 @@ function buildStrSettingsCards() {
     effectiveFee.textContent = `Airbnb keeps ${f.hostFeePct}% of each new booking (${f.hostFeeBasePct}% + ${f.vatPct}% VAT); old split-fee bookings: ${f.splitHostFeePct}%.`;
   };
   hostI.addEventListener('input', showFee); vatI.addEventListener('input', showFee); showFee();
-  secFees.appendChild(formRow('Airbnb fee model for new bookings', modelS, 'Which fee new bookings pay. Past reservations are recognised automatically from their own fee and booking date.'));
   secFees.appendChild(el('div', { class: 'form-row horizontal' },
     formRow('Host fee % (before VAT)', hostI, 'Airbnb\'s host-only fee — 15.5% since 13 Oct 2026.'),
     formRow('VAT on Airbnb\'s fee %', vatI, 'VAT Airbnb charges on its fee (also on the old 3% fee). Your payouts fit 19%.')
@@ -1799,7 +1792,7 @@ function buildStrSettingsCards() {
   const fillI = pctInput(af.fillPct, STRATEGY_DEFAULTS.fillPct, { min: '0', max: '50' });
   const maxI  = pctInput(af.maximisePct, STRATEGY_DEFAULTS.maximisePct, { min: '0', max: '100' });
   const capI  = pctInput(af.autoCapPct, STRATEGY_DEFAULTS.capPct, { min: '0', max: '50' });
-  secPricing.appendChild(el('div', { class: 'form-row horizontal' },
+  const pctRow = secPricing.appendChild(el('div', { class: 'form-row horizontal' },
     formRow('Fill nights: lower by %', fillI),
     formRow('Maximise rate: raise by %', maxI),
     formRow('Auto: at most ± %', capI, 'Auto moves the price by ½% per point of occupancy ahead of / behind last year, ±3% for months that usually sell out / stay quiet, capped here.')
@@ -1839,33 +1832,17 @@ function buildStrSettingsCards() {
   const lmDaysI = input({ value: af.lastMinuteDays != null ? af.lastMinuteDays : STRATEGY_DEFAULTS.lmDays, type: 'number', min: '0', max: '30', step: '1', placeholder: String(STRATEGY_DEFAULTS.lmDays) });
   const lmModeS = select([{ value: 'measured', label: 'Measured from my bookings' }, { value: 'fixed', label: 'Fixed %' }], ssCur.lmMode);
   const lmPctI  = pctInput(af.lastMinutePct, STRATEGY_DEFAULTS.lmPct, { min: '0', max: '50' });
-  secPricing.appendChild(el('div', { class: 'form-row horizontal' },
+  const lmRow = secPricing.appendChild(el('div', { class: 'form-row horizontal' },
     formRow('Last-minute window (days)', lmDaysI, 'Open nights this close to the date get the last-minute drop (Fill nights, and Auto unless it\'s raising the price).'),
     formRow('Last-minute drop', lmModeS, 'Measured: how much cheaper your last-minute bookings went, shown in STR Daily Rates.'),
     formRow('Fixed / fallback %', lmPctI, 'Used when "Fixed", or when nothing has been measured yet.')
   ));
 
 
-  const feeI = input({ value: af.guestFeePct != null ? af.guestFeePct : AIRBNB_GUEST_FEE_PCT, type: 'number', placeholder: String(AIRBNB_GUEST_FEE_PCT) });
   const taxI = input({ value: af.taxPct      != null ? af.taxPct      : AIRBNB_TAX_PCT,      type: 'number', placeholder: String(AIRBNB_TAX_PCT) });
   const cleanI = input({ value: af.cleaningFee != null ? af.cleaningFee : AIRBNB_CLEANING_FEE, type: 'number', placeholder: String(AIRBNB_CLEANING_FEE) });
-  secFees.appendChild(el('div', { class: 'form-row horizontal' },
-    formRow('Guest service fee % (old split fee only)', feeI, 'Old model only: what Airbnb added for the guest on top of your price (~14%). Used for reservations booked before 13 Oct 2026.'),
-    formRow('Occupancy / tourist tax %', taxI, 'Any tax added to the guest total. Leave 0 if not applicable.')
-  ));
-  const cleanStratS = select([
-    { value: 'keep', label: 'I keep my Airbnb cleaning fee as it is' },
-    { value: 'raise', label: 'I raise my Airbnb cleaning fee by the old guest fee too' }
-  ], af.cleaningStrategy === 'raise' ? 'raise' : 'keep');
-  const protectS = select([
-    { value: 'payout', label: 'What I receive (recommended)' },
-    { value: 'guest', label: 'What the guest paid' }
-  ], af.feeProtect === 'guest' ? 'guest' : 'payout');
-  secFees.appendChild(formRow('Old-fee prices should keep', protectS,
-    'How bookings made before 13 Oct 2026 are converted to today\'s fee. What I receive: the price rises enough to pay you the same. What the guest paid: the guest pays the same and you receive less.'));
-  secFees.appendChild(formRow('Cleaning fee after the fee change', cleanStratS,
-    'Keep: the guest fee your guests used to pay on cleaning moves into the nightly rate, so a guest pays the same total as before (e.g. €40 a night + €40 cleaning, 19% fee → €50 a night). Raise: it stays with cleaning (€48 a night + €48 cleaning).'));
-  secFees.appendChild(formRow('Cleaning fee (flat, per booking)', cleanI, 'Flat fee the guest pays for cleaning, once per booking (no guest fee/tax added). Published in the daily-rate feed for the Short-Term-Rentals repo.'));
+  secFees.appendChild(formRow('Occupancy / tourist tax %', taxI, 'Any tax added to the guest total. Leave 0 if not applicable.'));
+  secFees.appendChild(formRow('Cleaning fee (flat, per booking)', cleanI, 'Flat fee the guest pays for cleaning, once per booking. Also taken off past bookings to get the nightly price, and shown on the website.'));
 
   const globalDiscI = input({ value: af.globalDiscountPct != null ? af.globalDiscountPct : '', type: 'number', min: '0', max: '100', placeholder: '0' });
   secWebsite.appendChild(formRow('Global promotional discount %', globalDiscI, 'Applied to all properties and months when publishing rates. Override per month in STR Rates → Promotional Discount.'));
@@ -1885,19 +1862,28 @@ function buildStrSettingsCards() {
       'Hide all prices on the website (every property)'),
     'Overrides each property\'s own "Website prices" setting. Guests see "Price on request" and ask for a quote on WhatsApp. Takes effect a few minutes after saving, once the website rebuilds.'));
 
-  // Airbnb calendars are fetched by the GitHub calendar sync (STR Daily Rates
-  // → "Set up calendar sync"). An own proxy (docs/ical-proxy.md) is optional:
-  // with one, this browser also fetches them. Public proxies are never used.
-  const proxyI = input({ value: af.icalProxyUrl || '', placeholder: 'https://calendar-proxy.<you>.workers.dev' });
-  secCal.appendChild(formRow('Calendar proxy (optional)', proxyI,
-    'Not needed: Airbnb calendars are fetched by the GitHub calendar sync (STR Daily Rates). If you also run your own proxy (a free Cloudflare Worker — docs/ical-proxy.md), this browser fetches through it too. Public proxies are never used.'));
+  // A property or a month can use another strategy than the global one.
+  const overrides = listActive('properties').flatMap(p => [p.pricingStrategy, ...Object.values(p.monthStrategies || {}).map(m => m?.strategy)]);
+  const syncShown = () => {
+    const used = new Set([stratS.value, ...overrides]);
+    const off = fixedC.checked;
+    const show = (node, on) => { node.style.display = on ? '' : 'none'; };
+    show(stratS.closest('.form-row'), !off);
+    show(fillI.closest('.form-row'), !off && used.has('fill'));
+    show(maxI.closest('.form-row'), !off && used.has('maximise'));
+    show(capI.closest('.form-row'), !off && used.has('auto'));
+    show(pctRow, !off && ['fill', 'maximise', 'auto'].some(k => used.has(k)));
+    show(lmRow, !off && (used.has('fill') || used.has('auto')));
+    show(gapPctI.closest('.form-row.horizontal'), !off);
+  };
+  stratS.addEventListener('change', syncShown);
+  fixedC.addEventListener('change', syncShown);
+  syncShown();
 
   const save = () => {
-    const fee = parseFloat(feeI.value);
     const tax = parseFloat(taxI.value);
     const clean = parseFloat(cleanI.value);
     const globalDisc = parseFloat(globalDiscI.value);
-    if (feeI.value !== '' && (isNaN(fee) || fee < 0)) { toast('Guest fee % must be a positive number', 'warning'); return; }
     const hostFee = parseFloat(hostI.value), vat = parseFloat(vatI.value), weekend = parseFloat(weekendI.value), growth = parseFloat(growthI.value);
     if (hostI.value !== '' && (isNaN(hostFee) || hostFee < 0 || hostFee >= 50)) { toast('Host fee % must be between 0 and 50', 'warning'); return; }
     if (vatI.value !== '' && (isNaN(vat) || vat < 0 || vat > 40)) { toast('VAT % must be between 0 and 40', 'warning'); return; }
@@ -1917,17 +1903,9 @@ function buildStrSettingsCards() {
     const windowMonths = parseInt(windowI.value, 10);
     if (windowI.value !== '' && (isNaN(windowMonths) || windowMonths < 1 || windowMonths > 36)) { toast('Availability window must be between 1 and 36 months', 'warning'); return; }
     if (globalDiscI.value !== '' && (isNaN(globalDisc) || globalDisc < 0 || globalDisc > 100)) { toast('Global discount must be between 0 and 100', 'warning'); return; }
-    const proxyUrl = proxyI.value.trim().replace(/\/+$/, '');
-    if (proxyUrl && !/^https:\/\/[a-z0-9.-]+\.workers\.dev(\/[^\s?#]*)?$/i.test(proxyUrl)) {
-      toast('Calendar proxy must be an https://….workers.dev address (the app only allows connections there)', 'warning', 6000); return;
-    }
     state.db.settings.airbnb = {
       ...(state.db.settings.airbnb || af),
       hideAllSitePrices: hideAllChk.checked,
-      guestFeePct:       feeI.value === '' ? AIRBNB_GUEST_FEE_PCT : fee,
-      feeModel:          modelS.value,
-      cleaningStrategy:  cleanStratS.value,
-      feeProtect:        protectS.value,
       hostFeeBasePct:    hostI.value === '' ? DEFAULT_HOST_FEE_BASE_PCT : hostFee,
       vatPct:            vatI.value === '' ? DEFAULT_VAT_PCT : vat,
       weekendUpliftPct:  weekendI.value === '' ? DEFAULT_WEEKEND_UPLIFT_PCT : weekend,
@@ -1947,7 +1925,6 @@ function buildStrSettingsCards() {
       cleaningFee:       cleanI.value === '' ? AIRBNB_CLEANING_FEE : clean,
       globalDiscountPct: globalDiscI.value === '' ? 0 : globalDisc,
       availabilityWindowMonths: windowI.value === '' ? 9 : windowMonths,
-      icalProxyUrl:           proxyUrl,
       icalPublicFallback:     false,
       allowPublicIcalProxies: false
     };
