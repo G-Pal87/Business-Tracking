@@ -12,7 +12,7 @@ import { growthFor, selectPools, netOfDeductions, finishedNights, OWN_YEAR_NIGHT
 import { buildAirbnbList, rowStatus } from '../core/airbnb-list.js';
 import { openPaymentForm } from './payments.js';
 import { todayYmd, addDaysYmd, addMonthsYmd } from '../core/dates.js';
-import { strategySettings, resolveStrategy, strategyEffect, STRATEGY_LABEL, STRATEGIES, SOURCE_LABEL, gapRunLength, specialDateFor, clampRate, GAP_DEFAULTS } from '../core/pricing-strategy.js';
+import { strategySettings, resolveStrategy, strategyEffect, STRATEGY_LABEL, STRATEGIES, SOURCE_LABEL, gapRunLength, specialDateFor, clampRate, adjustFor, GAP_DEFAULTS } from '../core/pricing-strategy.js';
 import { calendarSyncTick, renderSyncBanner, syncLine, refreshNow, calSyncSettings } from './calsync-app.js';
 
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
@@ -408,8 +408,10 @@ function buildPricedSuggester(propertyId, histMap) {
       const run = gapRunLength(date, unavailable, gapMax);
       if (run) { rate *= 1 - gapPct / 100; extras.push(`Gap night −${gapPct}% (${run}-night gap between bookings)`); }
     }
+    const adj = adjustFor(prop, ym).pct;
+    if (adj) { rate *= 1 + adj / 100; extras.push(`Your change ${adj > 0 ? '+' : '−'}${Math.abs(adj)}%`); }
     const c = clampRate(rate, minRate, maxRate);
-    const listRate = clampRate(s.rate * (1 + eff.pct / 100) * (sp ? 1 + sp.pct / 100 : 1), minRate, maxRate).rate;
+    const listRate = clampRate(s.rate * (1 + eff.pct / 100) * (sp ? 1 + sp.pct / 100 : 1) * (1 + adj / 100), minRate, maxRate).rate;
     if (c.capped) extras.push(c.capped === 'min' ? `Kept at your minimum ${Math.round(minRate)}` : `Kept at your maximum ${Math.round(maxRate)}`);
     return { ...s, historyRate: s.rate, listRate, special: sp?.label || null, rate: c.rate, adr: s.adr * (c.rate / s.rate),
       strategy: { ...eff, strategy: r.strategy, source: r.source }, extras, capped: c.capped };
@@ -637,7 +639,8 @@ function renderYearComparisonTable(data, month1, ccy) {
 function computeRecommendedADR(propertyId, month1, histMap = historicNightMap(propertyId), year = null) {
   const y = year || Number(todayStr().slice(0, 4));
   const s = buildSuggester(histMap, byId('properties', propertyId))(`${y}-${String(month1).padStart(2, '0')}-15`);
-  return s ? Math.round(s.weekdayRate) : null;
+  const adj = adjustFor(byId('properties', propertyId), `${y}-${String(month1).padStart(2, '0')}`).pct;
+  return s ? Math.round(s.weekdayRate * (1 + adj / 100)) : null;
 }
 
 // Says whether a proposed rate includes a yearly growth uplift, and why.
@@ -1656,6 +1659,34 @@ function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender,
   const soon = new Set(months.slice(0, 3));
   const shown = _listAll ? rows : rows.filter(r => soon.has(r.ym));
 
+  // Your own % on top of the suggestion; empty removes it.
+  const savePct = (ym, text) => {
+    const prop = byId('properties', propertyId);
+    if (!prop) return;
+    const v = parseFloat(text);
+    const pct = Number.isFinite(v) ? Math.max(-50, Math.min(100, v)) : null;
+    const months = { ...(prop.monthAdjustPct || {}) };
+    if (ym) {
+      if ((months[ym] ?? null) === pct) return;
+      if (pct == null) delete months[ym]; else months[ym] = pct;
+      upsert('properties', { ...prop, monthAdjustPct: months });
+    } else {
+      if ((prop.priceAdjustPct ?? null) === pct) return;
+      upsert('properties', { ...prop, priceAdjustPct: pct });
+    }
+    toast(`${ym ? `${MONTHS[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}` : 'All months'}: ${pct == null ? 'no change of your own' : `${pct > 0 ? '+' : ''}${pct}%`}`, 'success');
+    // Redraw just after: the change fires on blur, often from a click.
+    setTimeout(onRerender, 150);
+  };
+  const pctInput = (value, placeholder, label, ym) => {
+    const i = input({ type: 'number', min: '-50', max: '100', step: '1', placeholder });
+    i.value = value != null ? String(value) : '';
+    i.setAttribute('aria-label', label);
+    i.addEventListener('change', () => savePct(ym, i.value));
+    return i;
+  };
+  const prop = byId('properties', propertyId);
+
   // Flex rows, not a grid: on narrow screens the stylesheet stacks every grid.
   const box = el('div', { class: 'card str-list' });
   box.appendChild(el('div', { class: 'str-list-head' },
@@ -1663,9 +1694,12 @@ function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender,
     el('span', { class: left ? 'muted' : 'str-done' }, left ? `${left} to do` : '✓ All entered')));
   box.appendChild(el('div', { class: 'fx-hint' },
     'Type these into Airbnb\'s calendar, then tick each row. Last-minute and gap-night discounts aren\'t included.'));
+  box.appendChild(el('label', { class: 'str-all' }, 'Change all months by',
+    pctInput(prop?.priceAdjustPct, '0', 'Percentage change for all months', null), '%',
+    el('span', { class: 'muted' }, 'A month\'s own figure replaces this. Your own prices stay as typed.')));
   box.appendChild(el('div', { class: 'str-row str-cols' },
     el('div', { class: 'str-dates' }, 'Dates'), el('div', { class: 'str-price' }, 'Sun–Thu'),
-    el('div', { class: 'str-price' }, 'Fri/Sat'), el('div', { class: 'str-status' }, 'Status')));
+    el('div', { class: 'str-price' }, 'Fri/Sat'), el('div', { class: 'str-pct' }, 'Change %'), el('div', { class: 'str-status' }, 'Status')));
   for (const r of shown) {
     const was = entered[r.key];
     const status = rowStatus(r, was);
@@ -1689,7 +1723,10 @@ function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender,
     }
     box.appendChild(el('div', { class: `str-row${status === 'entered' ? ' is-done' : ''}` },
       el('div', { class: 'str-dates' }, name), el('div', { class: 'str-price' }, money(r.wd)),
-      el('div', { class: 'str-price' }, money(r.we)), el('div', { class: 'str-status' }, ...action)));
+      el('div', { class: 'str-price' }, money(r.we)),
+      el('div', { class: 'str-pct' }, r.type === 'month' && !own
+        ? pctInput(prop?.monthAdjustPct?.[r.ym], String(prop?.priceAdjustPct ?? 0), `Percentage change for ${mon}`, r.ym) : null),
+      el('div', { class: 'str-status' }, ...action)));
     if (editing) {
       const [year, month1] = r.ym.split('-').map(Number);
       box.appendChild(el('div', { class: 'str-edit' }, renderADRTargetForm({ propertyId, anchor: r.ym,

@@ -121,6 +121,18 @@ export function specialDateFor(date, list) {
   return null;
 }
 
+// ── Your own % change ────────────────────────────────────────────────────────
+// Set on STR Daily Rates → Prices: property.priceAdjustPct for all months,
+// property.monthAdjustPct[ym] for one month (which replaces it, 0 included).
+// Returns { pct, source: 'month' | 'all' | null }.
+export function adjustFor(prop, ym) {
+  const has = v => v != null && v !== '' && Number.isFinite(Number(v));
+  const m = prop?.monthAdjustPct?.[ym];
+  if (has(m)) return { pct: Number(m), source: 'month' };
+  if (has(prop?.priceAdjustPct)) return { pct: Number(prop.priceAdjustPct), source: 'all' };
+  return { pct: 0, source: null };
+}
+
 // ── Price limits ─────────────────────────────────────────────────────────────
 // A property's minimum / maximum Airbnb rate; null = no limit.
 export function clampRate(rate, min, max) {

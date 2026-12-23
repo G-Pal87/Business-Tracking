@@ -63,8 +63,17 @@
 
 .str-edit { padding: 16px 20px; border-top: 1px solid var(--border); background: color-mix(in srgb, var(--accent) 4%, transparent); }
 
+.str-pct { flex: 0 0 72px; }
+.str-pct .input { width: 72px; text-align: right; }
+.str-all { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 20px 12px; font-size: 13px; font-weight: 600; }
+.str-all .input { width: 80px; text-align: right; }
+.str-all .muted { font-size: 12px; font-weight: 400; }
+
 @media (max-width: 600px) {
   .str-edit { padding: 14px; }
+  .str-all { padding-left: 14px; padding-right: 14px; }
+  .str-row > .str-status { flex-basis: 100%; }
+  .str-cols .str-pct { flex-basis: 72px; }
   .str-head .select { max-width: none; width: 100%; }
   /* Name on its own line; prices and the tick button share the next one. */
   .str-dates { flex: 1 1 100%; }

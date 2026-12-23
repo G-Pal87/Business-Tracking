@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildAirbnbList, rowStatus } from '../../js/core/airbnb-list.js';
-import { strategySettings, resolveStrategy } from '../../js/core/pricing-strategy.js';
+import { strategySettings, resolveStrategy, adjustFor } from '../../js/core/pricing-strategy.js';
 import { propertyFeeSettings } from '../../js/core/airbnb-fees.js';
 import { finishedNights } from '../../js/core/pricing-model.js';
 
@@ -58,4 +58,12 @@ test('a property can have its own weekend uplift, including none', () => {
   assert.equal(propertyFeeSettings(af, {}).weekendUpliftPct, 10);
   assert.equal(propertyFeeSettings(af, { weekendUpliftPct: 25 }).weekendUpliftPct, 25);
   assert.equal(propertyFeeSettings(af, { weekendUpliftPct: 0 }).weekendUpliftPct, 0);
+});
+
+test('your % change: a month replaces the all-months figure, 0 included', () => {
+  const prop = { priceAdjustPct: 10, monthAdjustPct: { '2027-01': 0, '2027-08': 25 } };
+  assert.deepEqual(adjustFor(prop, '2027-02'), { pct: 10, source: 'all' });
+  assert.deepEqual(adjustFor(prop, '2027-08'), { pct: 25, source: 'month' });
+  assert.equal(adjustFor(prop, '2027-01').pct, 0);
+  assert.equal(adjustFor({}, '2027-01').pct, 0);
 });
