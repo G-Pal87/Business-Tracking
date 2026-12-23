@@ -1348,6 +1348,18 @@ export function isRentPayment(p) {
   return (p.stream === 'long_term_rental' || p.type === 'rental') && !NON_RENT_PAYMENT_TYPES.has(p.type);
 }
 
+// Money that counts towards a month's rent: rent received, and (negative) rent
+// given back when a lease is terminated.
+export function isRentFlow(p) {
+  return isRentPayment(p) || p.type === 'rent_refund';
+}
+
+// Every rent period of a lease as if it had not been cut short — what a
+// move-out settlement splits.
+export function leaseRentPeriods(t) {
+  return _scheduleSegment({ ...t, leaseEndDate: '' }, t.id);
+}
+
 // Tenants whose rent is expected: never prospective ones; a past tenant only
 // up to their termination/lease-end date (or this month if neither is set —
 // switching a tenant to "Past" without an end date used to keep generating
@@ -1598,7 +1610,7 @@ function _rentPaymentsByProperty() {
   return memoGet(_rentIdxCache(), 'idx', () => {
     const byProp = new Map();
     for (const p of listActivePayments()) {
-      if (!isRentPayment(p)) continue;
+      if (!isRentFlow(p)) continue;
       const mk = rentMonthOf(p);
       if (!mk) continue;
       let byMonth = byProp.get(p.propertyId);
@@ -1659,22 +1671,44 @@ function _buildPaymentSchedule(property) {
     }
   }
 
+  // Figures confirmed at a lease termination, by tenant → month. Ignored once
+  // the termination date is moved (they were worked out for the old one).
+  const confirmed = new Map();
+  for (const t of tenants) {
+    const s = t.terminationSettlement;
+    if (s?.rentDue && s.termDate === t.terminationDate) confirmed.set(t.id, new Map(s.rentDue.map(r => [r.monthKey, r.amount])));
+  }
+
   const todayStr = today();
   const out = [];
   for (const [mk, entries] of byMonth) {
     const monthPays = paysByMonth.get(mk) || [];
     const used = new Set();
-    for (const e of entries) {
+    for (let e of entries) {
       // One tenant that month: any rent payment for the property counts, as
       // before. A hand-over month matches each part to a payment tagged with
       // that tenant (or an untagged one), and one payment settles one part.
       const cands = entries.length === 1 ? monthPays
         : monthPays.filter(p => !used.has(p.id) && (!p.tenantId || p.tenantId === e.tenantId))
           .sort((a, b) => (b.tenantId === e.tenantId) - (a.tenantId === e.tenantId));
-      const paidPayment = cands.find(p => p.status === 'paid') || null;
-      const linkedPayment = paidPayment || cands[0] || null;
+      const rentCands = cands.filter(isRentPayment);
+      const paidPayment = rentCands.find(p => p.status === 'paid') || null;
+      const linkedPayment = paidPayment || rentCands[0] || null;
       if (entries.length > 1 && paidPayment) used.add(paidPayment.id);
-      const paid = !!paidPayment;
+      let paid = !!paidPayment;
+      // A month confirmed at termination is paid only when the whole confirmed
+      // amount has arrived (net of refunds).
+      const due = confirmed.get(e.tenantId)?.get(mk);
+      if (due !== undefined) {
+        const year = Number(mk.slice(0, 4));
+        const net = cands.filter(p => p.status === 'paid').reduce((s, p) => s + ((p.currency || e.currency) === e.currency
+          ? Number(p.amount) || 0
+          : (Number(p.amount) || 0) * toEUR(1, p.currency, year) / toEUR(1, e.currency, year)), 0);
+        const outstanding = Math.max(0, Math.round((due - net) * 100) / 100);
+        paid = outstanding < 1;
+        e = { ...e, amount: due, amountEUR: toEUR(due, e.currency, year), settled: true,
+          outstanding: paid ? 0 : outstanding, outstandingEUR: paid ? 0 : toEUR(outstanding, e.currency, year) };
+      }
       // Skip unpaid entries in a vacant period or on/after the sold date
       if (!paid) {
         const inVacant = vacantPeriods.some(vp =>
@@ -1752,7 +1786,7 @@ export function buildReconciliationData(year, ownerFilter, scope) {
   // on 2 January), so it gets its own map keyed by property.
   const rentByProp = new Map();
   for (const p of listActivePayments()) {
-    if (p.status === 'paid' && isRentPayment(p) && rentMonthOf(p).startsWith(yearStr)) {
+    if (p.status === 'paid' && isRentFlow(p) && rentMonthOf(p).startsWith(yearStr)) {
       const arr = rentByProp.get(p.propertyId) || [];
       arr.push(p);
       rentByProp.set(p.propertyId, arr);

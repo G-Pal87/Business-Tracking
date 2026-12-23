@@ -13,7 +13,7 @@
 // (to Trash) or the month marked as correct — remembered per month and set of
 // payments in settings.rentChecks.dismissed, so a new payment flags it again.
 import { state, markDirty } from './state.js';
-import { listActivePayments, generatePaymentSchedule, isRentPayment, rentMonthOf, toEUR, byId, tenantRentForMonth, derivedCache, memoGet } from './data.js';
+import { listActivePayments, generatePaymentSchedule, isRentFlow, rentMonthOf, toEUR, byId, tenantRentForMonth, derivedCache, memoGet } from './data.js';
 
 export const OVERPAY_TOLERANCE = 0.02;   // 2% (rounding, FX, bank fees)
 const SAME_AMOUNT = 0.005;                // ±0.5% counts as the same amount
@@ -31,7 +31,7 @@ function paidRentByPropertyMonth() {
 function buildPaidRentIndex() {
   const out = new Map();
   for (const p of listActivePayments()) {
-    if (p.status !== 'paid' || !isRentPayment(p) || !p.propertyId) continue;
+    if (p.status !== 'paid' || !isRentFlow(p) || !p.propertyId) continue;
     const mk = rentMonthOf(p);
     if (!mk) continue;
     let byMonth = out.get(p.propertyId);

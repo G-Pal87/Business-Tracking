@@ -49,7 +49,7 @@ export function getAttentionItems(props, weight = () => 1, day = todayYmd()) {
       const due = generatePaymentSchedule(p).filter(e => !e.paid && e.date < day);
       if (due.length) {
         const oldest = due.reduce((m, e) => (e.date < m ? e.date : m), due[0].date);
-        out.overdue.push({ prop: p, months: due.length, eur: due.reduce((s, e) => s + (e.amountEUR || 0), 0) * w, oldest, days: diffDaysYmd(oldest, day) });
+        out.overdue.push({ prop: p, months: due.length, eur: due.reduce((s, e) => s + ((e.outstandingEUR ?? e.amountEUR) || 0), 0) * w, oldest, days: diffDaysYmd(oldest, day) });
       }
     }
     // Empty / idle / in renovation.

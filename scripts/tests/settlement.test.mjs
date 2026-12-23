@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 const { setDb } = await import('../../js/core/state.js');
 const data = await import('../../js/core/data.js');
-const { computeSettlement, recordSettlement } = await import('../../js/core/settlement.js');
+const { computeSettlement, applyTermination } = await import('../../js/core/settlement.js');
 
 // Synthetic lease: 1 000 a month, calendar months, deposit 1 000.
 const load = ({ paidSep = true, paidAug = true, moveIn = false, deposit = 1000 } = {}) => setDb({
@@ -19,63 +19,92 @@ const load = ({ paidSep = true, paidAug = true, moveIn = false, deposit = 1000 }
 });
 const tenant = () => data.byId('tenants', 't1');
 
-test('paid month, leaving on the 12th: refund only what a replacement pays for (default)', () => {
+const sched = mk => data.generatePaymentSchedule(data.byId('properties', 'p1')).filter(e => e.monthKey === mk);
+const rec = mk => data.buildReconciliationData(2026, '', 'all')[0].months[Number(mk.slice(5)) - 1];
+const settle = opts => { const s = computeSettlement({ tenant: tenant(), ...opts }); applyTermination(tenant(), s, { note: opts.note }); return s; };
+const pay = (id, mk, amount) => data.upsert('payments', { id, propertyId: 'p1', tenantId: 't1', amount, currency: 'EUR', date: `${mk}-01`, rentMonth: mk, status: 'paid', type: 'rental', stream: 'long_term_rental' });
+
+test('suggested: days to the termination date, or to the day before a new tenant pays', () => {
   load();
-  const s = computeSettlement({ tenant: tenant(), termDate: '2026-09-12', replacementFrom: '2026-09-21' });
-  assert.deepEqual(s.period && [s.period.from, s.period.to, s.period.paid, s.period.usedDays, s.period.unusedDays], ['2026-09-01', '2026-09-30', 1000, 12, 18]);
-  assert.equal(s.refundDays, 10);                       // 21–30 Sep
-  assert.equal(s.refund, 333.33);
-  assert.equal(s.toGiveBack, 1333.33);                  // + deposit
-  // replacement from the day after (default) = every unused day
-  assert.equal(computeSettlement({ tenant: tenant(), termDate: '2026-09-12' }).refund, 600);
-  assert.equal(computeSettlement({ tenant: tenant(), termDate: '2026-09-12', policy: 'all' }).refund, 600);
-  assert.equal(computeSettlement({ tenant: tenant(), termDate: '2026-09-12', policy: 'none' }).refund, 0);
-  // a replacement only after the period → nothing refunded
+  const s = computeSettlement({ tenant: tenant(), termDate: '2026-09-12' });
+  assert.deepEqual([s.period.from, s.period.to, s.period.paid, s.period.due, s.refund, s.toGiveBack], ['2026-09-01', '2026-09-30', 1000, 400, 600, 1600]);
+  const r = computeSettlement({ tenant: tenant(), termDate: '2026-09-12', replacementFrom: '2026-09-21' });
+  assert.deepEqual([r.period.due, r.refund, r.changed], [666.67, 333.33, false]);
+  // a new tenant only after the period → the whole period is charged
   assert.equal(computeSettlement({ tenant: tenant(), termDate: '2026-09-12', replacementFrom: '2026-10-05' }).refund, 0);
 });
 
-test('deductions come out of the deposit; beyond it the tenant owes', () => {
+test('the confirmed figure is what the schedule and Reconciliation show', () => {
   load();
-  let s = computeSettlement({ tenant: tenant(), termDate: '2026-09-30', deductions: [{ reason: 'Cleaning', amount: 150 }, { reason: '', amount: '' }] });
-  assert.equal(s.refund, 0);                            // left on the last day: nothing unused
-  assert.deepEqual(s.deductions, [{ reason: 'Cleaning', amount: 150 }]);
-  assert.equal(s.toGiveBack, 850);
-  s = computeSettlement({ tenant: tenant(), termDate: '2026-09-30', deductions: [{ reason: 'Damage', amount: 1400 }] });
-  assert.equal(s.toGiveBack, 0); assert.equal(s.tenantOwes, 400);
+  const s = settle({ termDate: '2026-09-12', edits: { '2026-09': 750 }, note: 'agreed' });
+  assert.deepEqual([s.refund, s.changed], [250, true]);
+  const [sep] = sched('2026-09');
+  assert.deepEqual([sep.amount, sep.paid], [750, true]);
+  assert.deepEqual([rec('2026-09').expected, rec('2026-09').actual], [750, 750]);
+  assert.equal(sched('2026-10').length, 0);
 });
 
-test('unpaid rent (current and earlier) is settled from the deposit', () => {
-  load({ paidSep: false, paidAug: false });
-  const s = computeSettlement({ tenant: tenant(), termDate: '2026-09-15' });
-  assert.deepEqual(s.rentRows.map(r => [r.monthKey, r.amount]), [['2026-08', 1000], ['2026-09', 500]]);
-  assert.equal(s.refund, 0);
-  assert.equal(s.tenantOwes, 500);                      // 1 000 deposit − 1 500 rent
-  assert.equal(computeSettlement({ tenant: tenant(), termDate: '2026-09-15', includeUnpaidRent: false }).rentRows.length, 0);
+test('a part payment: only the excess is refunded, a shortfall is owed', () => {
+  load({ paidSep: false });
+  pay('part', '2026-09', 400);
+  assert.deepEqual((s => [s.refund, s.rentRows.length])(computeSettlement({ tenant: tenant(), termDate: '2026-09-12' })), [0, 0]);
+  const s = computeSettlement({ tenant: tenant(), termDate: '2026-09-18' });
+  assert.deepEqual([s.refund, s.rentRows[0].amount, s.toGiveBack], [0, 200, 800]);
+});
+
+test('deposit too small: the rest stays owed, and Mark Paid takes only that', () => {
+  load({ paidSep: false, deposit: 500 });
+  const s = settle({ termDate: '2026-09-30' });
+  assert.equal(s.tenantOwes, 500);
+  const [sep] = sched('2026-09');
+  assert.deepEqual([sep.amount, sep.paid, sep.overdue, sep.outstanding], [1000, false, true, 500]);
+  pay('rest', '2026-09', 500);
+  assert.equal(sched('2026-09')[0].paid, true);
+});
+
+test('unpaid rent left off the deposit stays owed; earlier months can be changed', () => {
+  load({ paidAug: false, paidSep: false });
+  const s = settle({ termDate: '2026-09-15', includeUnpaidRent: false });
+  assert.deepEqual([s.toGiveBack, s.stillOwedRent], [1000, 1500]);
+  assert.equal(sched('2026-08')[0].outstanding, 1000);
+  assert.equal(sched('2026-09')[0].outstanding, 500);
+  load({ paidAug: false });
+  settle({ termDate: '2026-09-12', edits: { '2026-08': 0 }, note: 'waived' });
+  assert.deepEqual([sched('2026-08')[0].amount, sched('2026-08')[0].paid], [0, true]);
+});
+
+test('rent paid ahead is refunded', () => {
+  load();
+  pay('oct', '2026-10', 1000);
+  const s = settle({ termDate: '2026-09-30' });
+  assert.deepEqual([s.totalRefund, s.toGiveBack], [1000, 2000]);
+  assert.equal(rec('2026-10').actual, 0);
+});
+
+test('changing a settlement replaces its records', () => {
+  load({ paidAug: false });
+  settle({ termDate: '2026-09-12', deductions: [{ reason: 'Cleaning', amount: 100 }] });
+  const first = tenant().terminationSettlement.paymentIds;
+  settle({ termDate: '2026-09-12', edits: { '2026-09': 500 }, note: 'fix', excludeIds: first });
+  assert.ok(first.every(id => !data.listActivePayments().some(p => p.id === id)));
+  assert.equal(rec('2026-09').actual, 500);
+  assert.equal(rec('2026-08').actual, 1000);
+  assert.equal(data.listActivePayments().filter(p => p.type === 'deposit_withheld').length, 0);
+});
+
+test('pro-rating off suggests the whole period; moving the date drops the confirmed figure', () => {
+  load();
+  data.upsert('tenants', { ...tenant(), prorateRent: false });
+  assert.equal(computeSettlement({ tenant: tenant(), termDate: '2026-09-12' }).period.due, 1000);
+  load();
+  settle({ termDate: '2026-09-12', edits: { '2026-09': 750 }, note: 'x' });
+  data.upsert('tenants', { ...tenant(), terminationDate: '2026-09-15', leaseEndDate: '2026-09-15' });
+  assert.equal(sched('2026-09')[0].amount, 500);
 });
 
 test('rent from move-in day: the period runs 17th → 16th', () => {
-  load({ moveIn: true });
-  data.upsert('payments', { id: 'r10', propertyId: 'p1', tenantId: 't1', amount: 1000, currency: 'EUR', date: '2026-09-17', status: 'paid', type: 'rental', stream: 'long_term_rental' });
-  const s = computeSettlement({ tenant: tenant(), termDate: '2026-10-01', policy: 'all' });
-  assert.deepEqual([s.period.from, s.period.to, s.period.usedDays, s.period.unusedDays], ['2026-09-17', '2026-10-16', 15, 15]);
-  assert.equal(s.refund, 500);
-});
-
-test('recording: refund lowers revenue, unpaid rent and kept deductions become income; schedule stays right', () => {
-  load({ paidAug: false });
-  const s = computeSettlement({ tenant: tenant(), termDate: '2026-09-12', policy: 'all', deductions: [{ reason: 'Cleaning', amount: 100 }] });
-  // refund 600 (13–30 Sep), Aug unpaid 1 000, cleaning 100 → 600 + 1 000 − 1 100 = 500 back
-  assert.equal(s.toGiveBack, 500);
-  data.upsert('tenants', { ...tenant(), status: 'past', leaseEndDate: '2026-09-12', terminationDate: '2026-09-12' });
-  const made = recordSettlement(tenant(), s);
-  assert.deepEqual(made.map(p => [p.type, p.amount, p.rentMonth || '']), [['rent_refund', -600, '2026-09'], ['rental', 1000, '2026-08'], ['deposit_withheld', 100, '']]);
-  assert.ok(made.every(p => p.status === 'paid' && p.stream === 'long_term_rental' && p.tenantId === 't1' && p.date === '2026-09-12'));
-  // the refund isn't rent: September still reads as paid (1 000 for 1–12 Sep expected), August now paid
-  const sched = data.generatePaymentSchedule(data.byId('properties', 'p1'));
-  const sep = sched.find(e => e.monthKey === '2026-09'), aug = sched.find(e => e.monthKey === '2026-08');
-  assert.equal(sep.amount, 400); assert.equal(sep.paid, true);
-  assert.equal(aug.paid, true);
-  // net money for September: 1 000 paid − 600 refunded = 400 = the 12 days used
-  const sepNet = data.listActivePayments().filter(p => (p.rentMonth || p.date.slice(0, 7)) === '2026-09' && p.type !== 'deposit_withheld').reduce((t, p) => t + p.amount, 0);
-  assert.equal(sepNet, 400);
+  load({ moveIn: true, paidSep: false });
+  pay('r10', '2026-09', 1000);
+  const s = computeSettlement({ tenant: tenant(), termDate: '2026-10-01' });
+  assert.deepEqual([s.period.from, s.period.to, s.period.chargedDays, s.refund], ['2026-09-17', '2026-10-16', 15, 500]);
 });

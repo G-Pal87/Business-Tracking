@@ -655,7 +655,7 @@ export function recordRentPaymentsBulk(prop, entries) {
         id: newId('pay'),
         propertyId: prop.id,
         tenantId: entry.tenantId || null,
-        amount: entry.amount,
+        amount: entry.outstanding || entry.amount, // only what is still owed
         currency: entry.currency,
         date: entry.date,
         type: 'rental',
@@ -941,23 +941,23 @@ function buildScheduleSection(wrap) {
         note: 'An entry is "paid" when a matching payments record with status=paid exists for that property/month — see _scheduleSegment\'s paidPayment lookup.',
         source: 'js/core/data.js:715-717 _scheduleSegment() (paid flag); js/modules/payments.js:728 buildScheduleSection()'
       }));
-    kpiRow.appendChild(kpiCard('Overdue', String(overdueAll.length), overdueAll.length ? formatEUR(overdueAll.reduce((s, e) => s + e.amountEUR, 0)) : '—', overdueAll.length ? 'danger' : '',
+    kpiRow.appendChild(kpiCard('Overdue', String(overdueAll.length), overdueAll.length ? formatEUR(overdueAll.reduce((s, e) => s + (e.outstandingEUR ?? e.amountEUR), 0)) : '—', overdueAll.length ? 'danger' : '',
       overdueAll.length ? () => openSchedOverdue('Overdue Rent — Worst First', overdueAll) : null, {
         title: 'Overdue',
         formula: 'Count of scheduled rent entries where paid = false and the due date has already passed; € total = Σ amountEUR of those entries',
         inputs: [
           { label: 'Overdue entries', value: String(overdueAll.length) },
-          { label: 'Sum (EUR)', value: overdueAll.length ? formatEUR(overdueAll.reduce((s, e) => s + e.amountEUR, 0)) : '€0' }
+          { label: 'Sum (EUR)', value: overdueAll.length ? formatEUR(overdueAll.reduce((s, e) => s + (e.outstandingEUR ?? e.amountEUR), 0)) : '€0' }
         ],
         source: 'js/core/data.js:729 _scheduleSegment() — overdue = !paid && dueDate < now; js/modules/payments.js:729 buildScheduleSection()'
       }));
-    kpiRow.appendChild(kpiCard('Upcoming', String(upcomingAll.length), upcomingAll.length ? formatEUR(upcomingAll.reduce((s, e) => s + e.amountEUR, 0)) : '—', '',
+    kpiRow.appendChild(kpiCard('Upcoming', String(upcomingAll.length), upcomingAll.length ? formatEUR(upcomingAll.reduce((s, e) => s + (e.outstandingEUR ?? e.amountEUR), 0)) : '—', '',
       upcomingAll.length ? () => openSchedByMonth('Upcoming Rent by Month', upcomingAll) : null, {
         title: 'Upcoming',
         formula: 'Count of scheduled rent entries where paid = false and overdue = false (includes entries due later this month); € total = Σ amountEUR of those entries',
         inputs: [
           { label: 'Upcoming entries', value: String(upcomingAll.length) },
-          { label: 'Sum (EUR)', value: upcomingAll.length ? formatEUR(upcomingAll.reduce((s, e) => s + e.amountEUR, 0)) : '€0' }
+          { label: 'Sum (EUR)', value: upcomingAll.length ? formatEUR(upcomingAll.reduce((s, e) => s + (e.outstandingEUR ?? e.amountEUR), 0)) : '€0' }
         ],
         source: 'js/modules/payments.js:730 buildScheduleSection()'
       }));
@@ -1085,7 +1085,8 @@ function buildScheduleSection(wrap) {
         tr.appendChild(el('td', { class: 'muted', style: 'font-size:12px' }, tenantObj?.name || prop.tenantName || '—'));
         tr.appendChild(el('td', {}, fmtDate(s.date)));
         tr.appendChild(el('td', { class: 'muted' }, s.monthKey));
-        tr.appendChild(el('td', { class: 'right num' }, formatMoney(s.amount, s.currency, { maxFrac: 0 })));
+        tr.appendChild(el('td', { class: 'right num' }, formatMoney(s.amount, s.currency, { maxFrac: 0 }),
+          s.outstanding && s.outstanding < s.amount ? el('div', { class: 'muted', style: 'font-size:11px' }, `${formatMoney(s.outstanding, s.currency, { maxFrac: 0 })} still owed`) : null));
         tr.appendChild(el('td', { class: 'muted', style: 'font-size:12px' }, s.currency));
         tr.appendChild(el('td', {},
           s.paid ? el('span', { class: 'badge success' }, 'Paid')
@@ -1291,7 +1292,7 @@ function openSchedByProperty(title, entries, { split = false } = {}) {
   for (const e of entries) {
     const x = m.get(e.prop.id) || { property: e.prop.name, owner: getPersonName(e.prop.owner), n: 0, months: [], overdue: 0, upcoming: 0, eur: 0 };
     x.n++; x.months.push(e.monthKey); x.eur += e.amountEUR || 0;
-    if (e.overdue) x.overdue += e.amountEUR || 0; else x.upcoming += e.amountEUR || 0;
+    if (e.overdue) x.overdue += (e.outstandingEUR ?? e.amountEUR) || 0; else x.upcoming += e.amountEUR || 0;
     m.set(e.prop.id, x);
   }
   const rows = [...m.values()].map(x => {
@@ -1317,7 +1318,7 @@ function openSchedByProperty(title, entries, { split = false } = {}) {
 // Overdue rent, worst first, with days late.
 function openSchedOverdue(title, entries) {
   const today = todayYmd();
-  const rows = entries.map(e => ({ property: e.prop.name, tenant: schedTenant(e), dueDate: e.date, late: Math.max(0, diffDaysYmd(e.date, today)), amount: e.amount, currency: e.currency, eur: e.amountEUR || 0 }))
+  const rows = entries.map(e => ({ property: e.prop.name, tenant: schedTenant(e), dueDate: e.date, late: Math.max(0, diffDaysYmd(e.date, today)), amount: e.outstanding ?? e.amount, currency: e.currency, eur: (e.outstandingEUR ?? e.amountEUR) || 0 }))
     .sort((a, b) => b.late - a.late || b.eur - a.eur);
   openScheduleBreakdown(title, rows, [
     { key: 'property', label: 'Property' },

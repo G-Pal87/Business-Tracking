@@ -13,7 +13,7 @@
 // included — the dashboards hold the owner / scope filters.
 import { state } from '../core/state.js';
 import { el, fmtDate } from '../core/ui.js';
-import { listActive, listActivePayments, generatePaymentSchedule, isReservationNight, isRentPayment, toEUR, formatEUR, invoiceCashDate, byId, formatMoney } from '../core/data.js';
+import { listActive, listActivePayments, generatePaymentSchedule, isReservationNight, isRentFlow, toEUR, formatEUR, invoiceCashDate, byId, formatMoney } from '../core/data.js';
 import { navigate, getModules } from '../core/router.js';
 import { todayYmd, addDaysYmd, diffDaysYmd, parseYmd, daysInMonth } from '../core/dates.js';
 import { isOwnerBlockSummary } from '../core/ical.js';
@@ -312,7 +312,7 @@ function moneyData(it, today) {
     if (p.status !== 'paid' || !p.date) continue;
     const d = p.date.slice(0, 10);
     if (!d.startsWith(ym) && !d.startsWith(prev)) continue;
-    const k = p.stream === 'short_term_rental' ? 'str' : isRentPayment(p) ? 'rent' : null;
+    const k = p.stream === 'short_term_rental' ? 'str' : isRentFlow(p) ? 'rent' : null;
     if (k) addTo(k, d, toEUR(p.amount, p.currency, d));
   }
   let overdueInv = 0, overdueN = 0;

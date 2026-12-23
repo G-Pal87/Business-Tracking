@@ -4,11 +4,11 @@ import { historyButton } from './activity.js';
 import { upsert, softDelete, listActive, byId, newId, formatMoney, generatePaymentSchedule, getContractExpiryFlag, getTenantDisplayStatus, getPeopleOwners, getPersonName, syncPropertyStatus } from '../core/data.js';
 import { CURRENCIES, PROPERTY_STATUSES } from '../core/config.js';
 import { isHungary, MESSAGE_LANGUAGES } from '../core/electricity.js';
-import { computeSettlement, recordSettlement } from '../core/settlement.js';
+import { computeSettlement, applyTermination } from '../core/settlement.js';
 import { runBatch } from '../core/state.js';
 import { recordRentPaymentsBulk } from './payments.js';
 import { mkTh } from './analytics-helpers.js';
-import { thisMonthYm, addDaysYmd } from '../core/dates.js';
+import { thisMonthYm } from '../core/dates.js';
 
 let _sortCol = -1, _sortDir = 1, _tenSearch = '';
 
@@ -373,6 +373,12 @@ function openForm(existing, onSave, defaults = {}) {
       else statusS.value = existing.status;
     } });
     box.appendChild(undo);
+    if (existing.terminationSettlement?.paymentIds) {
+      box.appendChild(button('Change settlement', { variant: 'sm ghost', onClick: () => {
+        closeModal();
+        setTimeout(() => openTerminationModal(byId('tenants', existing.id) || existing, onSave), 220);
+      } }));
+    }
     // Correct a wrong termination date: the lease end moves with it (the
     // rent schedule stops there) and so do the payments booked at
     // termination (withheld deposit / fee).
@@ -446,6 +452,7 @@ function openForm(existing, onSave, defaults = {}) {
       delete updated.terminationDate;
       delete updated.terminationDepositAction;
       delete updated.terminationComments;
+      delete updated.terminationSettlement;
       updated.status = statusS.value === 'past' ? 'active' : statusS.value;
     }
     if (prorateChk.checked) delete updated.prorateRent; else updated.prorateRent = false;
@@ -523,13 +530,14 @@ function openForm(existing, onSave, defaults = {}) {
         !['deposit_withheld', 'termination_fee', 'deposit'].includes(p.type) && (p.rentMonth || (p.date || '').slice(0, 7)) > newTerm.slice(0, 7));
       toast(`Termination moved to ${fmtDate(newTerm)} — rent schedule updated${termPays.length ? `, ${termPays.length} termination payment(s) re-dated` : ''}.`, 'info', 7000);
       if (listActive('payments').some(p => p.tenantId === updated.id && p.type === 'rent_refund')) {
-        toast('This lease has a move-out settlement worked out for the old date — check its rent refund in Payments (or cancel and re-terminate).', 'warning', 10000);
+        toast('This lease has a move-out settlement worked out for the old date — open the tenant and use “Change settlement”.', 'warning', 10000);
       }
       if (after.length) toast(`${after.length} rent payment(s) already received for months after ${fmtDate(newTerm)} are kept — check them in Payments (refund or move them).`, 'warning', 10000);
     }
     if (cancelTermination) {
-      const termPays = listActive('payments').filter(p => p.tenantId === updated.id && (p.type === 'deposit_withheld' || p.type === 'termination_fee'));
-      if (termPays.length) toast(`Termination cancelled — ${termPays.length} payment(s) booked at termination (withheld deposit / fee) are still in Payments; delete them there if they no longer apply.`, 'warning', 9000);
+      const settled = new Set(existing.terminationSettlement?.paymentIds || []);
+      const termPays = listActive('payments').filter(p => p.tenantId === updated.id && (settled.has(p.id) || p.type === 'deposit_withheld' || p.type === 'termination_fee'));
+      if (termPays.length) toast(`Termination cancelled — ${termPays.length} payment(s) booked at termination (refunds, rent from the deposit, deductions) are still in Payments; delete them there if they no longer apply.`, 'warning', 9000);
     }
     if (closedKinds.length) {
       toast(`Closed open ${[...new Set(closedKinds)].join(' & ')} as of ${fmtDate(updated.leaseStartDate)}`, 'info', 5000);
@@ -590,41 +598,36 @@ function openTerminationModal(tenant, onSave) {
     )
   ));
 
+  // Changing an earlier settlement: start from what was confirmed then.
+  const before = tenant.terminationSettlement?.paymentIds ? tenant.terminationSettlement : null;
+
   // Termination date — defaults to today
-  const termDateI = input({ type: 'date', value: today() });
+  const termDateI = input({ type: 'date', value: before ? tenant.terminationDate : today() });
   body.appendChild(formRow('Termination Date (last day)', termDateI));
 
   // ── Move-out settlement (core/settlement.js) ──
-  // Unused days of the last paid rent period: refund only what a replacement
-  // pays for (default), all of them, or none; then deposit minus deductions.
-  let policy = 'replacement';
-  const deductions = [];
-  const replI = input({ type: 'date' });
+  // Every figure is suggested and can be changed; what is confirmed here is
+  // what the rent schedule and Reconciliation use.
+  const deductions = (before?.otherDeductions || []).map(d => ({ ...d }));
+  // The user's own rent figures by month; anything absent follows the suggestion.
+  const edits = before && before.termDate === tenant.terminationDate ? { ...before.edits } : {};
+  const replI = input({ type: 'date', value: before?.replacementFrom || '' });
   const unpaidChk = el('input', { type: 'checkbox', id: 'setUnpaid' });
-  unpaidChk.checked = true;
+  unpaidChk.checked = before ? before.includeUnpaidRent !== false : true;
   const card = el('div', { style: 'border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin:8px 0 12px' });
   card.appendChild(el('div', { style: 'font-weight:700;margin-bottom:8px' }, 'Move-out settlement'));
+  card.appendChild(el('div', { class: 'muted', style: 'font-size:12px;margin-bottom:8px' }, 'The figures are suggestions — change any of them to match what you agreed.'));
+  card.appendChild(formRow('New tenant pays from (optional)', replI, 'Charges the leaving tenant up to the day before. Leave empty to charge up to their last day.'));
   const periodBox = el('div', { style: 'font-size:13px;margin-bottom:8px' });
-  const policyBox = el('div', { style: 'display:flex;flex-direction:column;gap:6px;margin-bottom:10px;font-size:13px' });
-  const radio = (val, label) => {
-    const r = el('input', { type: 'radio', name: 'set-policy', value: val });
-    r.checked = policy === val;
-    r.onchange = () => { policy = val; recalc(); };
-    return el('label', { style: 'display:flex;align-items:center;gap:8px;cursor:pointer' }, r, label);
-  };
-  policyBox.appendChild(radio('replacement', 'Refund only the days a replacement pays for'));
-  const replRow = el('div', { style: 'display:flex;align-items:center;gap:8px;margin-left:24px' }, el('span', { class: 'muted' }, 'Replacement pays from'), replI);
-  policyBox.appendChild(replRow);
-  policyBox.appendChild(radio('all', 'Refund all unused days'));
-  policyBox.appendChild(radio('none', 'No refund'));
-  const unpaidRow = el('label', { for: 'setUnpaid', style: 'display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-bottom:8px' }, unpaidChk, 'Settle unpaid rent from the deposit');
+  const rentBox = el('div', { style: 'display:flex;flex-direction:column;gap:6px;margin-bottom:10px;font-size:13px' });
+  const unpaidRow = el('label', { for: 'setUnpaid', style: 'display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-bottom:8px' }, unpaidChk, 'Take unpaid rent from the deposit (if not, it stays owed)');
   const dedBox = el('div', { style: 'display:flex;flex-direction:column;gap:6px;margin-bottom:8px' });
   const dedBtns = el('div', { style: 'display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap' },
     button('+ Add deduction', { variant: 'sm ghost', onClick: () => { deductions.push({ reason: '', amount: '' }); drawDeductions(); } }),
     (tenant.deposit || 0) > 0 ? button('Keep the whole deposit', { variant: 'sm ghost', onClick: () => { deductions.push({ reason: 'Deposit kept', amount: tenant.deposit }); drawDeductions(); } }) : null);
   const breakdown = el('div', { style: 'font-size:13px;border-top:1px solid var(--border);padding-top:8px' });
   card.appendChild(periodBox);
-  card.appendChild(policyBox);
+  card.appendChild(rentBox);
   card.appendChild(unpaidRow);
   card.appendChild(el('div', { class: 'muted', style: 'font-size:12px;margin-bottom:4px' }, `Deductions from the deposit (${money(tenant.deposit || 0)} held) — damage, cleaning, termination fee…`));
   card.appendChild(dedBox);
@@ -636,7 +639,7 @@ function openTerminationModal(tenant, onSave) {
     dedBox.innerHTML = '';
     deductions.forEach((d, i) => {
       const rI = input({ value: d.reason, placeholder: 'Reason, e.g. cleaning' });
-      const aI = input({ type: 'number', value: d.amount, min: 0, step: 1, placeholder: 'Amount' });
+      const aI = input({ type: 'number', value: d.amount, min: 0, step: 0.01, placeholder: 'Amount' });
       aI.style.maxWidth = '140px';
       rI.oninput = () => { d.reason = rI.value; recalc(); };
       aI.oninput = () => { d.amount = aI.value; recalc(); };
@@ -646,98 +649,110 @@ function openTerminationModal(tenant, onSave) {
     recalc();
   }
 
+  // One input per month with a figure to confirm; rebuilt only when the set of
+  // months changes, so typing keeps the cursor.
+  const rentInputs = new Map();
+  let rentKeys = '';
+  function drawRentInputs(s) {
+    const rows = [];
+    for (const r of s.rentRows) if (!r.final) rows.push({ mk: r.monthKey, label: `Still owed for ${r.monthKey}`, value: r.amount, suggested: r.suggested });
+    if (s.period) rows.push({ mk: s.period.monthKey, label: `Rent due for the last period (${s.period.monthKey})`, value: s.period.due, suggested: s.period.suggestedDue });
+    const keys = rows.map(r => r.mk).join();
+    if (keys !== rentKeys) {
+      rentKeys = keys;
+      rentBox.innerHTML = '';
+      rentInputs.clear();
+      for (const r of rows) {
+        const i = input({ type: 'number', min: 0, step: 0.01, 'data-month': r.mk });
+        i.style.maxWidth = '140px';
+        const hint = el('span', { class: 'muted', style: 'font-size:12px' });
+        i.oninput = () => { if (i.value === '') delete edits[r.mk]; else edits[r.mk] = i.value; recalc(); };
+        rentInputs.set(r.mk, { i, hint });
+        rentBox.appendChild(el('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' },
+          el('span', { style: 'flex:1;min-width:200px' }, r.label), i, hint));
+      }
+    }
+    for (const r of rows) {
+      const { i, hint } = rentInputs.get(r.mk);
+      if (document.activeElement !== i) i.value = r.value;
+      hint.textContent = r.value === r.suggested ? '' : `suggested ${money(r.suggested)}`;
+    }
+  }
+
   let settlement = null;
   function recalc() {
     const termDate = termDateI.value || today();
-    if (!replI.value || replI.dataset.auto === '1') { replI.value = addDaysYmd(termDate, 1); replI.dataset.auto = '1'; }
-    settlement = computeSettlement({ tenant, termDate, policy, replacementFrom: replI.value, deductions, includeUnpaidRent: unpaidChk.checked });
+    settlement = computeSettlement({ tenant, termDate, replacementFrom: replI.value, edits, deductions,
+      includeUnpaidRent: unpaidChk.checked, excludeIds: before?.paymentIds || [] });
     const s = settlement, pd = s.period;
     periodBox.innerHTML = '';
     if (!pd) periodBox.appendChild(el('div', { class: 'muted' }, 'No rent period of this lease covers that date — nothing to split.'));
     else {
-      periodBox.appendChild(el('div', {}, `Rent period ${fmtDate(pd.from)} – ${fmtDate(pd.to)}: `,
+      periodBox.appendChild(el('div', {}, `Rent period ${fmtDate(pd.from)} – ${fmtDate(pd.to)} (${money(pd.fullAmount)}): `,
         el('strong', {}, pd.paid > 0 ? `${money(pd.paid)} paid` : 'not paid'),
-        el('span', { class: 'muted' }, ` · ${pd.usedDays} day(s) used, ${pd.unusedDays} unused`)));
+        el('span', { class: 'muted' }, ` · ${pd.chargedDays} of ${pd.days} day(s) charged`)));
     }
-    const showPolicy = pd && pd.paid > 0 && pd.unusedDays > 0;
-    policyBox.style.display = showPolicy ? 'flex' : 'none';
-    replRow.style.display = policy === 'replacement' ? 'flex' : 'none';
-    unpaidRow.style.display = s.rentRows.length || (pd && pd.paid <= 0) ? 'flex' : 'none';
+    drawRentInputs(s);
+    unpaidRow.style.display = s.rentRows.length ? 'flex' : 'none';
     breakdown.innerHTML = '';
     const line = (label, amt, strong) => el('div', { style: `display:flex;justify-content:space-between;padding:2px 0;${strong ? 'font-weight:700;font-size:15px;border-top:1px solid var(--border);margin-top:4px;padding-top:6px' : ''}` },
       el('span', {}, label), el('span', {}, amt));
-    if (showPolicy) breakdown.appendChild(line(`Rent refund (${s.refundDays} of ${pd.unusedDays} unused day(s))`, `+${money(s.refund)}`));
+    if (s.refund) breakdown.appendChild(line(`Rent refund for ${pd.monthKey}`, `+${money(s.refund)}`));
+    for (const r of s.aheadRows) breakdown.appendChild(line(`Rent paid ahead for ${r.monthKey}`, `+${money(r.amount)}`));
     if (s.deposit) breakdown.appendChild(line('Deposit', `+${money(s.deposit)}`));
-    for (const d of [...s.rentRows, ...s.deductions]) breakdown.appendChild(line(d.reason, `−${money(d.amount)}`));
+    for (const d of [...(s.includeUnpaidRent ? s.rentRows : []), ...s.deductions]) breakdown.appendChild(line(d.reason, `−${money(d.amount)}`));
     breakdown.appendChild(s.tenantOwes > 0
       ? line('Tenant owes', money(s.tenantOwes), true)
       : line('To give back', money(s.toGiveBack), true));
+    if (s.stillOwedRent) breakdown.appendChild(line('Rent still owed, not taken from the deposit', money(s.stillOwedRent)));
   }
-  termDateI.addEventListener('input', recalc);
-  termDateI.addEventListener('change', recalc);
-  replI.addEventListener('change', () => { replI.dataset.auto = ''; recalc(); });
+  // A new date is a new calculation: drop figures typed for the old one.
+  const onDate = () => { for (const k of Object.keys(edits)) delete edits[k]; recalc(); };
+  termDateI.addEventListener('change', onDate);
+  replI.addEventListener('change', onDate);
   unpaidChk.addEventListener('change', recalc);
-  recalc();
+  drawDeductions();
 
   // Comments
-  const commentsT = textarea({ placeholder: 'Reason for termination, notes…' });
-  commentsT.value = '';
-  body.appendChild(formRow('Comments', commentsT));
+  const commentsT = textarea({ placeholder: 'Reason for termination, or why you changed a suggested figure…' });
+  commentsT.value = before ? tenant.terminationComments || '' : '';
+  body.appendChild(formRow('Comments', commentsT, 'Required when you change a suggested figure.'));
 
-  const terminateBtn = button('Terminate & record settlement', { variant: 'primary', onClick: async () => {
+  const terminateBtn = button(before ? 'Save new settlement' : 'Terminate & record settlement', { variant: 'primary', onClick: async () => {
     const termDate = termDateI.value || today();
     const comments = commentsT.value.trim();
     if (tenant.leaseStartDate && termDate < tenant.leaseStartDate) {
       toast('Termination date cannot be before the lease start', 'danger'); return;
     }
     if (deductions.some(d => d.amount !== '' && !(Number(d.amount) >= 0))) { toast('Deduction amounts must be positive numbers', 'danger'); return; }
+    if (Object.values(edits).some(v => !(Number(v) >= 0))) { toast('Rent figures cannot be negative', 'danger'); return; }
     recalc();
     const s = settlement;
+    if (s.changed && !comments) { toast('Add a short comment saying why you changed a suggested figure', 'danger'); return; }
     const ok = await confirmDialog(
-      `Terminate the lease for "${tenant.name}" effective ${fmtDate(termDate)}?\n\n` +
+      `${before ? 'Replace the settlement' : 'Terminate the lease'} for "${tenant.name}" effective ${fmtDate(termDate)}?\n\n` +
+      (s.period ? `Rent due for ${s.period.monthKey}: ${money(s.period.due)}.\n` : '') +
       (s.tenantOwes > 0 ? `The tenant owes ${money(s.tenantOwes)}.` : `You give back ${money(s.toGiveBack)}.`) +
-      '\nStatus will be set to Past and the settlement recorded.',
-      { danger: true, okLabel: 'Confirm Termination' }
+      (before ? '\nThe payments recorded by the earlier settlement are replaced.' : '\nStatus will be set to Past and the settlement recorded.'),
+      { danger: true, okLabel: before ? 'Replace Settlement' : 'Confirm Termination' }
     );
     if (!ok) return;
 
-    // Append termination note to existing notes
-    let updatedNotes = tenant.notes || '';
-    if (comments) {
-      updatedNotes = (updatedNotes ? updatedNotes + '\n\n' : '') + `[Terminated ${termDate}] ${comments}`;
-    }
-    const kept = Math.min(s.deposit, s.totalDeductions);
-    runBatch(() => {
-      upsert('tenants', {
-        ...tenant,
-        status:                    'past',
-        leaseEndDate:              termDate,
-        terminationDate:           termDate,
-        terminationDepositAction:  !s.deposit ? 'none' : kept <= 0 ? 'returned' : kept >= s.deposit ? 'withheld' : 'partial',
-        terminationComments:       comments || null,
-        terminationSettlement: {
-          policy: s.policy, replacementFrom: s.replacementFrom || null, refund: s.refund, refundDays: s.refundDays,
-          deposit: s.deposit, deductions: [...s.rentRows, ...s.deductions], toGiveBack: s.toGiveBack, tenantOwes: s.tenantOwes,
-          period: s.period ? { from: s.period.from, to: s.period.to, paid: s.period.paid } : null
-        },
-        notes:                     updatedNotes
-      });
-      recordSettlement(tenant, s);
-    });
+    runBatch(() => applyTermination(byId('tenants', tenant.id) || tenant, s, { note: comments }));
     // Lease over (as of today) and no other tenant → the flat is Vacant.
     const statusChange = syncPropertyStatus(tenant.propertyId);
     if (statusChange) toast(`${byId('properties', tenant.propertyId)?.name || 'Property'} is now ${PROPERTY_STATUSES[statusChange.to]?.label || statusChange.to}`, 'info', 5000);
 
-    toast(`Lease terminated for ${tenant.name}`, 'success');
+    toast(before ? `Settlement updated for ${tenant.name}` : `Lease terminated for ${tenant.name}`, 'success');
     closeModal();
     if (onSave) onSave();
-    setTimeout(() => openSettlementSummary(byId('tenants', tenant.id) || tenant, s, onSave), 250);
+    setTimeout(() => openSettlementSummary(byId('tenants', tenant.id) || tenant, s, onSave, !before), 250);
   }});
   terminateBtn.style.background = '#ef4444';
   terminateBtn.style.borderColor = '#ef4444';
 
   openModal({
-    title: `Terminate Lease — ${tenant.name}`,
+    title: `${before ? 'Change Settlement' : 'Terminate Lease'} — ${tenant.name}`,
     body,
     footer: [button('Cancel', { onClick: closeModal }), terminateBtn],
     large: true
@@ -746,9 +761,9 @@ function openTerminationModal(tenant, onSave) {
 
 // After a termination: the amount to give back (or owed), and — when a
 // replacement takes over — their new lease from that date.
-function openSettlementSummary(tenant, s, onSave) {
+function openSettlementSummary(tenant, s, onSave, offerReplacement = true) {
   const result = s.tenantOwes > 0 ? `Tenant owes ${formatMoney(s.tenantOwes, s.currency, { maxFrac: 0 })}` : `To give back: ${formatMoney(s.toGiveBack, s.currency, { maxFrac: 0 })}`;
-  const replacement = s.policy === 'replacement' && s.replacementFrom && s.period && s.replacementFrom <= s.period.to;
+  const replacement = offerReplacement && s.replacementFrom && s.period && s.replacementFrom <= s.period.to;
   if (!replacement) { toast(`${tenant.name}: ${result}`, 'info', 8000); return; }
   const body = el('div', {});
   body.appendChild(el('div', { style: 'font-size:15px;font-weight:700;margin-bottom:10px' }, result));

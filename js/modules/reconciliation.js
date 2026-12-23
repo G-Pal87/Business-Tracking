@@ -1,6 +1,6 @@
 // Reconciliation – best-in-class heatmap dashboard
 import { el, fmtDate, drillDownModal, escapeHtml, openModal } from '../core/ui.js';
-import { availableYears, formatEUR, buildReconciliationData, listActivePayments, listActive, toEUR, getPersonName, byId, companyPropIds, isCompanyRecord, generatePaymentSchedule, isRentPayment, rentMonthOf } from '../core/data.js';
+import { availableYears, formatEUR, buildReconciliationData, listActivePayments, listActive, toEUR, getPersonName, byId, companyPropIds, isCompanyRecord, generatePaymentSchedule, isRentFlow, rentMonthOf } from '../core/data.js';
 import { mkSectionLabel, mkSummaryGrid, mkModalTable, groupByMonthKey, mkTh, mkExplainButton, mkDrillValue } from './analytics-helpers.js';
 import { fixMisTypedLongTermPayments } from './payments.js';
 
@@ -366,7 +366,7 @@ function openCellPaymentModal(title, ent, m) {
   // LT: the rent payments settling this month (by rent month, same as
   // Received); ST: every payment dated this month.
   const pays = ent.kind === 'lt'
-    ? listActivePayments().filter(p => p.propertyId === ent.id && isRentPayment(p) && rentMonthOf(p) === m.mk)
+    ? listActivePayments().filter(p => p.propertyId === ent.id && isRentFlow(p) && rentMonthOf(p) === m.mk)
     : listActivePayments().filter(p => p.propertyId === ent.id && p.date >= start && p.date <= end);
 
   const body = el('div');
@@ -722,7 +722,7 @@ function build() {
       // by payout date.
       const ltIds = new Set(withData.filter(e => e.kind === 'lt').map(e => e.id));
       const pays = listActivePayments().filter(p => p.status === 'paid' && propNames.has(p.propertyId) && (ltIds.has(p.propertyId)
-        ? isRentPayment(p) && rentMonthOf(p).startsWith(yr)
+        ? isRentFlow(p) && rentMonthOf(p).startsWith(yr)
         : (p.date || '').startsWith(yr)));
       const invs = listActive('invoices').filter(i => i.status === 'paid' && (i.issueDate || '').startsWith(yr) && svcNames.has(i.stream) && matchInvOwner(i) && matchInvScope(i));
       const allRows = [

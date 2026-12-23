@@ -194,7 +194,7 @@ function getLtRentPendingItems(range) {
         label: prop.name,
         detail: byId('tenants', entry.tenantId)?.name || 'Tenant',
         dueDate: entry.date,
-        amountEUR: entry.amountEUR * propW(prop),
+        amountEUR: (entry.outstandingEUR ?? entry.amountEUR) * propW(prop),
         overdue: entry.overdue
       });
     });
