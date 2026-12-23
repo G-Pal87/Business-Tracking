@@ -18,15 +18,15 @@
 // GITHUB_API (tests only).
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 // js/core/ical.js imports the app state module, which touches localStorage.
 if (!globalThis.localStorage) {
   const m = new Map();
   globalThis.localStorage = { getItem: k => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: k => m.delete(k) };
 }
-const here = path.dirname(new URL(import.meta.url).pathname);
 const { CALSYNC, syncPath, decryptCalendarJson, encryptCalendarJson, applyFetchedCalendar, closeBookedNights, isCalendarKey } =
-  await import(path.join(here, '../js/core/calsync.js'));
+  await import(new URL('../js/core/calsync.js', import.meta.url).href);
 
 const env = process.env;
 const API = env.GITHUB_API || 'https://api.github.com';
@@ -196,6 +196,6 @@ export async function main() {
   return 0;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().then(code => process.exit(code), e => { console.error(e); process.exit(1); });
 }
