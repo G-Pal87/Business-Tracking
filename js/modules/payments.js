@@ -5,7 +5,7 @@ import { historyButton } from './activity.js';
 import { upsert, softDelete, listActive, listActivePayments, byId, newId, formatMoney, formatEUR, toEUR, generatePaymentSchedule, getOrCreateForecast, getForecastEntries, upsertForecastEntry, applyReservationExpenseRules, removeReservationExpenses, deletePayment, setVendorCollection, vendorUsualCategory, buildGeneratedExpenseIndex, buildGeneratedExpenseCategoryIndex, buildReservationExpenseRefMap, formatRuleConflictWarning, getPeopleOwners, getPersonName, getContractExpiryFlag, dataStamp, sameDataStamp } from '../core/data.js';
 import { CURRENCIES, PAYMENT_STATUSES, STREAMS, AIRBNB_GUEST_FEE_PCT, AIRBNB_TAX_PCT, EXPENSE_CATEGORIES } from '../core/config.js';
 import { bookingFeeModel } from '../core/airbnb-fees.js';
-import { isLaterInstalment, asInstalment, isInstalmentKey, baseKey } from '../core/airbnb-instalments.js';
+import { isLaterInstalment, asInstalment, isInstalmentKey, baseKey, rowKind, recordKind, samePayout, matchCompletedRows } from '../core/airbnb-instalments.js';
 import { mkTh, mkExplainButton } from './analytics-helpers.js';
 import { navigate } from '../core/router.js';
 import { todayYmd, localYmd, diffDaysYmd } from '../core/dates.js';
@@ -1879,7 +1879,6 @@ function openCSVImport() {
       // history for the other 3, since none of their codes appear here.
       const csvRanges = csvDateRangesByProperty(rows, findProp);
       const allPays = listActivePayments();
-      const byAirbnbKeyPreview = new Map(allPays.filter(p => p.airbnbKey).map(p => [p.airbnbKey, p]));
       // status !== 'pending' matches the apply step's own removal loop below —
       // pending payments come from the separate pending-CSV and are never
       // touched by a completed-CSV import. Without this guard here, the
@@ -1892,19 +1891,24 @@ function openCSVImport() {
           reason: 'Airbnb key no longer present in this completed-payout export — reservation appears cancelled/removed on Airbnb' }));
 
       const addedRows = [], updatedRows = [], unchangedRows = [], skippedRows = [];
+      const removed = new Set(toDeleteRows.map(p => p.id));
+      const pairs = matchCompletedRows(
+        rows.map(row => ({ row, propertyId: findProp(row.listing)?.id })).filter(x => x.propertyId),
+        allPays.filter(p => !removed.has(p.id)));
+      let next = 0;
       for (const row of rows) {
         const pmatch = findProp(row.listing);
         if (!pmatch) {
           skippedRows.push({ ...row, propName: '—', reason: `No property matches listing "${row.listing || '—'}" — check property mapping` });
           continue;
         }
-        const existing = row.airbnbKey ? (byAirbnbKeyPreview.get(row.airbnbKey) ?? null) : null;
+        const { existing, row: keyed } = pairs[next++];
         if (!existing) {
           addedRows.push({ ...row, propName: pmatch.name, currency: row.currency || pmatch.currency,
             reason: 'No existing payment matches this Airbnb key — recorded as a new paid transaction' });
           continue;
         }
-        const changed = fieldsChanged(existing, buildCompletedPayFields(row, pmatch));
+        const changed = fieldsChanged(existing, buildCompletedPayFields(keyed, pmatch));
         const entry = { ...row, propName: pmatch.name, currency: row.currency || pmatch.currency,
           reason: changed
             ? 'Existing payment matched by Airbnb key — values differ from the CSV and will be overwritten'
@@ -2138,31 +2142,6 @@ function openCSVImport() {
         }
       }
 
-      // Array-valued, same reason as pendingByCode/pendingByRefP below: a
-      // single-slot Map would silently keep only whichever record happened
-      // to be last in listActivePayments() when two shared an airbnbKey,
-      // starving the other of every future update. Unlike a shared
-      // confirmationCode, an exact shared airbnbKey (which already encodes
-      // the dates) is strong enough evidence to treat siblings as genuine
-      // duplicates of the same booking outright, no overlap check needed.
-      const byAirbnbKey = new Map();
-      for (const p of listActivePayments()) {
-        if (p.airbnbKey) (byAirbnbKey.get(p.airbnbKey) || byAirbnbKey.set(p.airbnbKey, []).get(p.airbnbKey)).push(p);
-      }
-      // Fallback dedup index, keyed by property + confirmation code only (no
-      // dates): catches the same real-world booking when its exact airbnbKey
-      // (code|checkIn|checkOut) doesn't match anymore — e.g. an earlier import
-      // parsed the stay dates a day off via parseDateStr's non-ISO fallback.
-      // Without this, that earlier bad record never gets found and updated;
-      // this import creates a second, competing payment for the same stay
-      // instead, and the two then fight over the same nights on the calendar.
-      const byCodeAndProperty = new Map(); // `${propertyId}|${code}` -> [payments]
-      for (const p of listActivePayments()) {
-        if (p.source === 'airbnb' && p.status !== 'pending' && p.confirmationCode) {
-          const k = `${p.propertyId}|${p.confirmationCode}`;
-          (byCodeAndProperty.get(k) || byCodeAndProperty.set(k, []).get(k)).push(p);
-        }
-      }
       // Array-valued: more than one pending record can already share a code
       // (see historicNightMap's comment in str-rates.js for how that
       // happens) — a single code->record slot would silently see only one
@@ -2183,24 +2162,15 @@ function openCSVImport() {
       const genIndex = buildGeneratedExpenseIndex();
 
       // Upsert each row as a separate payment line item (one per type per code)
-      for (const row of rows) {
-        const matched = findProp(row.listing);
-        if (!matched) continue;
-
-        let existing = null;
-        if (row.airbnbKey) {
-          const keyMatches = byAirbnbKey.get(row.airbnbKey) || [];
-          if (keyMatches.length > 0) {
-            existing = keyMatches[0];
-            for (const dup of keyMatches.slice(1)) {
-              removeReservationExpenses(dup, orphanRefMap);
-              softDelete('payments', dup.id);
-            }
-          }
-        }
-        if (!existing && row.confirmationCode) {
-          const candidates = byCodeAndProperty.get(`${matched.id}|${row.confirmationCode}`) || [];
-          existing = candidates.find(p => staysOverlap(p.airbnbCheckIn, p.airbnbCheckOut, row.checkIn, row.checkOut)) || null;
+      // Which record each line stands for (see core/airbnb-instalments.js).
+      const pairs = matchCompletedRows(
+        rows.map(row => ({ row, propertyId: findProp(row.listing)?.id })).filter(x => x.propertyId),
+        listActivePayments());
+      for (const { row, propertyId, existing, duplicates } of pairs) {
+        const matched = byId('properties', propertyId);
+        for (const dup of duplicates) {
+          removeReservationExpenses(dup, orphanRefMap);
+          softDelete('payments', dup.id);
         }
         const newFields = buildCompletedPayFields(row, matched);
         const pay = existing ? { ...existing, ...newFields } : {
@@ -2222,13 +2192,6 @@ function openCSVImport() {
           upsert('payments', pay);
           if (existing) totalUpdated++; else totalAdded++;
         }
-        // Keep the lookup current within this same loop — otherwise two rows
-        // in one CSV that normalize to the same airbnbKey (e.g. two "noref"
-        // adjustment rows on the same day/listing/amount) each create their
-        // own brand-new payment instead of the second one finding/updating
-        // the first, seeding this exact class of duplicate all over again.
-        if (row.airbnbKey) byAirbnbKey.set(row.airbnbKey, [pay]);
-
         if (row.type.toLowerCase() === 'reservation') ruleConflicts.push(...applyReservationExpenseRules(pay, genIndex, categoryIndex));
 
         // Materialize every matching pending reservation for THIS stay (there
@@ -2241,7 +2204,7 @@ function openCSVImport() {
         // str-rates.js), and without this check the other one would be
         // wrongly marked paid/settled and its forecast frozen despite no
         // such payout ever happening. Also excludes pay.id itself: when this
-        // row's own `existing` match (found via byAirbnbKey above) was still
+        // row's own `existing` match (found by matchCompletedRows) was still
         // status:'pending' at the top of this import, it's captured in
         // pendingByCode's pre-loop snapshot too — without this check it then
         // "materializes" against itself, clobbering the paid write we just
@@ -2250,6 +2213,7 @@ function openCSVImport() {
         if (row.confirmationCode) {
           const pendings = (pendingByCode.get(row.confirmationCode) || [])
             .filter(p => p.id !== pay.id && staysOverlap(p.airbnbCheckIn, p.airbnbCheckOut, row.checkIn, row.checkOut)
+              && recordKind(p) === rowKind(row)
               && !isLaterInstalment({ date: p.date, nights: p.airbnbNights }, pay.date));
           for (const pending of pendings) {
             const pendingMonthKey = (pending.airbnbCheckIn || pending.date || '').slice(0, 7);
@@ -2314,9 +2278,8 @@ function openCSVImport() {
       applyAirbnbCancellations(cancelled);
       totalRemoved += cancelled.length;
 
-      // Array-valued — see byAirbnbKey's comment in the completed-CSV block
-      // above for why a single-slot Map here silently starves a duplicate of
-      // future updates.
+      // Array-valued: a single slot would starve a second record under the
+      // same key of future updates.
       const byAirbnbKeyP = new Map();
       for (const p of listActivePayments()) {
         if (p.airbnbKey) (byAirbnbKeyP.get(p.airbnbKey) || byAirbnbKeyP.set(p.airbnbKey, []).get(p.airbnbKey)).push(p);
@@ -2365,7 +2328,7 @@ function openCSVImport() {
         let existingByRef = null;
         if (!existingByKey && row.confirmationCode) {
           const candidates = (pendingByRefP.get(row.confirmationCode) || [])
-            .filter(p => isInstalmentKey(p.airbnbKey) === later);
+            .filter(p => isInstalmentKey(p.airbnbKey) === later && recordKind(p) === rowKind(row));
           if (candidates.length > 0) {
             // More than one already exists for this booking (see
             // pendingByRefP's comment above) — consolidate onto one and
@@ -2527,7 +2490,11 @@ function buildPaidByCode(pays) {
 function findPaidMatchForRow(paidByCode, row, propertyId) {
   if (!row.confirmationCode) return null;
   const overlaps = (ci1, co1, ci2, co2) => !!(ci1 && co1 && ci2 && co2 && ci1 < co2 && ci2 < co1);
-  const sameProp = (paidByCode.get(row.confirmationCode) || []).filter(p => p.propertyId === propertyId);
+  // Only a payment of the same kind settles a line, the closest in time first.
+  const gap = p => (p.date && row.date ? Math.abs(diffDaysYmd(p.date, row.date)) : 0);
+  const sameProp = (paidByCode.get(row.confirmationCode) || [])
+    .filter(p => p.propertyId === propertyId && recordKind(p) === rowKind(row))
+    .sort((a, b) => gap(a) - gap(b));
   const hit = sameProp.find(p => overlaps(p.airbnbCheckIn, p.airbnbCheckOut, row.checkIn, row.checkOut));
   if (hit) return hit;
   const rowHasDates = !!(row.checkIn && row.checkOut);
@@ -2559,12 +2526,17 @@ function csvDateRangesByProperty(rows, findProp) {
 function completedCsvKeySet(rows) {
   const keys = new Set(rows.map(r => r.airbnbKey).filter(Boolean));
   keys.skippedCodes = new Set((rows.invalidRows || []).map(r => r.confirmationCode).filter(Boolean));
+  keys.codes = new Set(rows.map(r => r.confirmationCode).filter(Boolean));
+  keys.codeKinds = new Set(rows.map(r => `${r.confirmationCode}|${rowKind(r)}`));
   return keys;
 }
 
 function isCompletedCsvOrphan(p, csvKeys, csvRanges) {
-  if (p.source !== 'airbnb' || p.status === 'pending' || !p.airbnbKey || csvKeys.has(p.airbnbKey)) return false;
+  if (p.source !== 'airbnb' || p.status === 'pending' || !p.airbnbKey || csvKeys.has(baseKey(p.airbnbKey))) return false;
   if (p.confirmationCode && csvKeys.skippedCodes?.has(p.confirmationCode)) return false;
+  // A booking listed only by another kind of line (say just its refund) says
+  // nothing about this payment.
+  if (csvKeys.codes?.has(p.confirmationCode) && !csvKeys.codeKinds.has(`${p.confirmationCode}|${recordKind(p)}`)) return false;
   const range = csvRanges.get(p.propertyId);
   if (!range || !p.date) return false;
   return p.date >= range.min && p.date <= range.max;
@@ -2802,15 +2774,15 @@ function mergeReservationRows(rows) {
   for (const row of rows) {
     if (row.type.toLowerCase() === 'reservation' && row.confirmationCode) {
       const gKey = `${row.confirmationCode}|${row.checkIn || ''}|${row.checkOut || ''}`;
-      if (groups.has(gKey)) {
-        const g = groups.get(gKey);
+      const g = (groups.get(gKey) || []).find(x => samePayout(x, row));
+      if (g) {
         g.amount        += row.amount;
         g.serviceFee    += row.serviceFee;
         g.cleaningFee   += row.cleaningFee;
         g.grossEarnings += row.grossEarnings;
       } else {
         const merged = { ...row, airbnbKey: gKey };
-        groups.set(gKey, merged);
+        (groups.get(gKey) || groups.set(gKey, []).get(gKey)).push(merged);
         out.push(merged);
       }
     } else {
@@ -2819,7 +2791,7 @@ function mergeReservationRows(rows) {
   }
 
   // Recompute per-night averages from the merged totals
-  for (const g of groups.values()) {
+  for (const g of [...groups.values()].flat()) {
     if (g.nights > 0) {
       g.avgGross             = Math.round((g.grossEarnings / g.nights) * 100) / 100;
       g.avgNightInclCleaning = Math.round((g.amount / g.nights) * 100) / 100;

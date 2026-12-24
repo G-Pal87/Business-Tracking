@@ -3,6 +3,7 @@ import { state, markDirty, runBatch, subscribe, dataRev } from './state.js';
 import { MASTER_CURRENCY, EXPENSE_CATEGORIES } from './config.js';
 import { today, toast } from './ui.js';
 import { daysInMonth, diffDaysYmd, addMonthsYmd, addDaysYmd } from './dates.js';
+import { combineInstalments, isInstalmentKey, baseKey } from './airbnb-instalments.js';
 
 const _fmtCache    = new Map();
 const _numFmtCache = new Map();
@@ -2294,6 +2295,17 @@ function _applyRuleGuarded(rule, payment, reservationRef, genIndex, tracker) {
 // alongside a new "Vendor rate" rule, both categorized "cleaning") only let
 // the first one through; different categories (e.g. cleaning + maintenance)
 // are unaffected — each owns its own category independently.
+// A stay paid in instalments has one set of expenses, worked out from the whole
+// stay whichever of its payments is being applied.
+function _wholeStay(payment) {
+  if (!payment.airbnbKey || !payment.confirmationCode) return payment;
+  const parts = listActivePayments().filter(p => p.id !== payment.id && p.status !== 'materialized' &&
+    p.propertyId === payment.propertyId && p.confirmationCode === payment.confirmationCode &&
+    baseKey(p.airbnbKey) === baseKey(payment.airbnbKey));
+  const all = [payment, ...parts.filter(isReservationNight)];
+  return all.some(p => isInstalmentKey(p.airbnbKey)) ? combineInstalments(all)[0] : payment;
+}
+
 export function applyReservationExpenseRules(payment, genIndex = null, categoryIndex = null, { allowInventory = true } = {}) {
   const reservationRef = payment.confirmationCode || payment.id;
   if (!reservationRef || !payment.propertyId) return [];
@@ -2301,6 +2313,7 @@ export function applyReservationExpenseRules(payment, genIndex = null, categoryI
   // code — they must not (re)generate its expenses, or they overwrite the
   // reservation's generated expense with their own (usually zero) fees.
   if (!isReservationNight(payment)) return [];
+  payment = _wholeStay(payment);
   const rules = listActive('reservationExpenseRules').filter(r =>
     r.enabled && (!r.propertyId || r.propertyId === payment.propertyId) &&
     (allowInventory || r.amountSource !== 'inventory')
@@ -2323,6 +2336,7 @@ export function applyRuleToPayment(rule, payment, genIndex = null, categoryIndex
   const reservationRef = payment.confirmationCode || payment.id;
   if (!reservationRef || !payment.propertyId) return [];
   if (!isReservationNight(payment)) return []; // see applyReservationExpenseRules
+  payment = _wholeStay(payment);
   const tracker = _makeClaimTracker(reservationRef, categoryIndex);
   const conflict = _applyRuleGuarded(rule, payment, reservationRef, genIndex, tracker);
   return conflict ? [conflict] : [];

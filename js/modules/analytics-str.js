@@ -3,6 +3,7 @@ import { el, openModal, fmtDate, drillDownModal } from '../core/ui.js';
 import * as charts from '../core/charts.js';
 import { state } from '../core/state.js';
 import { formatEUR, toEUR, listActive, listActivePayments, byId, isReservationNight, companyPropIds, isCompanyRecord, derivedCache, memoGet } from '../core/data.js';
+import { combineInstalments } from '../core/airbnb-instalments.js';
 import { todayYmd, addDaysYmd, parseYmd, utcYmd, diffDaysYmd } from '../core/dates.js';
 import { isOwnerBlockSummary } from '../core/ical.js';
 import { feeSettings, propertyFeeSettings, targetBase, payoutForRate, weekendFactor } from '../core/airbnb-fees.js';
@@ -271,13 +272,13 @@ function sumNightRevenue(payments, range = null) {
 // revenue stays on the payout date (getPaymentsInRange).
 function getStayPaymentsInRange(start, end, propIds) {
   const coPropIds = gScope === 'all' ? null : companyPropIds();
-  return listActivePayments().filter(p => {
+  return combineInstalments(listActivePayments().filter(p => {
     if (p.stream !== 'short_term_rental' || p.status !== 'paid' || !p.propertyId || !propIds.has(p.propertyId)) return false;
     if (coPropIds && !isCompanyRecord(p, coPropIds)) return false;
     const { ci, co } = stayDates(p);
     if (ci && co && co > ci) return ci <= end && co > start;
     return (p.date || '') >= start && (p.date || '') <= end;
-  });
+  }));
 }
 
 // Split iCal blocks into { reserved, owner } date sets (each [start,end) → nights).

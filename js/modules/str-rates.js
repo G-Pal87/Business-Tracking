@@ -8,6 +8,7 @@ import { fetchICal, parseICal, mergeBlocksChecked, isOwnerBlockSummary } from '.
 import { publishSnapshotBranch, fetchBranchFileText, dispatchRepoEvent } from '../core/github.js';
 import { AIRBNB_CLEANING_FEE } from '../core/config.js';
 import { feeSettings, propertyFeeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, weekendFactor, isWeekendNight, leadDays, isLastMinute, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
+import { combineInstalments } from '../core/airbnb-instalments.js';
 import { growthFor, selectPools, netOfDeductions, finishedNights, OWN_YEAR_NIGHTS, LONG_STAY_NIGHTS, LONG_STAY_WEIGHT } from '../core/pricing-model.js';
 import { buildAirbnbList, rowStatus } from '../core/airbnb-list.js';
 import { openPaymentForm } from './payments.js';
@@ -148,12 +149,12 @@ const feesFor = propertyId => propertyFeeSettings(state.db.settings?.airbnb, byI
 
 function buildHistoricNightMap(propertyId) {
   const map = new Map();
-  const rawBookings = paymentsOfProperty(propertyId).filter(p =>
+  const rawBookings = combineInstalments(paymentsOfProperty(propertyId).filter(p =>
     p.stream === 'short_term_rental' &&
     p.status !== 'materialized' &&          // materialized duplicates a paid record
     checkInOf(p) && checkOutOf(p) &&
     isReservationNight(p)
-  );
+  ));
 
   const bookings = [];
   const byCode = new Map(); // confirmationCode -> chosen booking so far
@@ -187,7 +188,8 @@ function buildHistoricNightMap(propertyId) {
   bookings.sort((a, b) => (a.source === 'airbnb' ? 1 : 0) - (b.source === 'airbnb' ? 1 : 0));
 
   // Money taken back after booking sits in separate adjustment rows (negative,
-  // same confirmation code). A stay other reservations now overlap was cut short
+  // same confirmation code). It is money, not price, so it never lowers the
+  // nightly rate; a stay refunded in full teaches no price at all. A stay other reservations now overlap was cut short
   // and rebooked: its real nights are unknown, so it isn't learnt from (and goes
   // first, so the new bookings win those nights).
   const deductions = new Map();
@@ -203,9 +205,10 @@ function buildHistoricNightMap(propertyId) {
   for (const booking of bookings) {
     const ci = booking._ci, co = booking._co;
     const taken = deductions.get(booking.confirmationCode);
-    let p = taken ? netOfDeductions(booking, taken) : booking;
-    const refunded = taken && !(airbnbRatePerNight(p, Math.max(1, Math.round((parseYMD(co) - parseYMD(ci)) / 86400000)), fs) > 0);
-    if (refunded) p = booking;   // nothing left: still a booked night, but no price to learn
+    const p = booking;
+    // nothing left after refunds: still a booked night, but no price to learn
+    const refunded = taken && !(airbnbRatePerNight(netOfDeductions(booking, taken),
+      Math.max(1, Math.round((parseYMD(co) - parseYMD(ci)) / 86400000)), fs) > 0);
     const nights = Math.max(0, Math.round((parseYMD(co) - parseYMD(ci)) / 86400000)) || p.airbnbNights;
     // The booking's AIRBNB DAILY RATE in today's host-only terms, excl.
     // cleaning (js/core/airbnb-fees.js): old split-fee bookings × (1 + guest
