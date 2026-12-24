@@ -4,6 +4,7 @@ import * as charts from '../core/charts.js';
 import { state } from '../core/state.js';
 import { formatEUR, toEUR, listActive, listActivePayments, byId, isReservationNight, companyPropIds, isCompanyRecord, derivedCache, memoGet } from '../core/data.js';
 import { combineInstalments } from '../core/airbnb-instalments.js';
+import { spreadOverStay } from '../core/stay-spread.js';
 import { todayYmd, addDaysYmd, parseYmd, utcYmd, diffDaysYmd } from '../core/dates.js';
 import { isOwnerBlockSummary } from '../core/ical.js';
 import { feeSettings, propertyFeeSettings, targetBase, payoutForRate, weekendFactor } from '../core/airbnb-fees.js';
@@ -35,16 +36,18 @@ const STR_TAB_KEY = 'btf:str_dash_tab';
 // existing drillDownModal calls — heatmap/month-revenue/month-spotlight footers).
 // A payment's amount in EUR at its own date (HUF-safe). Amounts are signed —
 // Airbnb adjustment rows may be negative — and are summed as-is.
-const payEUR = p => toEUR(p.amount, p.currency, p.date);
+const payEUR = p => toEUR(p.amount, p.currency, p.paidDate || p.date);
+// A payment split over two months is two rows but still one booking record.
+const bookingCount = rows => new Set(rows.map(p => p.id ?? p)).size;
 const AMOUNT_COL = { key: 'amount', label: 'Amount', right: true, tip: 'Paid amount for this record, in EUR.', format: (_v, row) => formatEUR(payEUR(row)) };
 
 const BOOKING_COLS = [
-  { key: 'date', label: 'Date', tip: 'Payment date.', format: v => fmtDate(v) },
+  { key: 'date', label: 'Date', tip: 'Payment date.', format: (v, row) => fmtDate(row.paidDate || v) },
   { key: 'airbnbNights', label: 'Nights', right: true, tip: 'Nights booked on this payment record.', format: v => v != null ? String(v) : '—' },
   AMOUNT_COL
 ];
 const BOOKING_COLS_WITH_PROPERTY = [
-  { key: 'date', label: 'Date', tip: 'Payment date.', format: v => fmtDate(v) },
+  { key: 'date', label: 'Date', tip: 'Payment date.', format: (v, row) => fmtDate(row.paidDate || v) },
   { key: 'propertyId', label: 'Property', tip: 'Property this booking is attributed to.', format: v => shortName(byId('properties', v)?.name || '—') },
   { key: 'airbnbNights', label: 'Nights', right: true, tip: 'Nights booked on this payment record.', format: v => v != null ? String(v) : '—' },
   AMOUNT_COL
@@ -67,7 +70,7 @@ function openNightsDrill(title, pays, range) {
 function openRevenueDrill(title, pays, withProperty = true) {
   const rows = [...pays].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   const cols = withProperty ? BOOKING_COLS_WITH_PROPERTY : BOOKING_COLS;
-  drillWithTotal(title, rows, cols.map(c => c.key === 'date' ? { ...c, format: (v, row) => row._total ? 'Total' : fmtDate(v) } :
+  drillWithTotal(title, rows, cols.map(c => c.key === 'date' ? { ...c, format: (v, row) => row._total ? 'Total' : fmtDate(row.paidDate || v) } :
     c.key === 'propertyId' ? { ...c, format: (v, row) => row._total ? '' : c.format(v, row) } :
     c.key === 'airbnbNights' ? { ...c, format: (v, row) => row._total ? '' : c.format(v, row) } :
     c.key === 'amount' ? { ...c, format: (v, row) => row._total ? formatEUR(row._sum) : c.format(v, row) } : c),
@@ -98,6 +101,12 @@ const pctOf = (a, b) => b > 0 ? (a / b * 100).toFixed(1) + '%' : '—';
 let gF = createFilterState({ period: 'this-year', compareTo: 'prev-year' });
 let gScope = 'company'; // 'company' | 'all' — same Scope rule as the other dashboards
 let gSpotlightPropId = null;
+// Which month income counts in: the payout's ('airbnb', as Airbnb reports it) or
+// the nights' ('stay', spread over the booking). Money only — never nights or rates.
+const INCOME_KEY = 'btf:str_income_basis';
+let gIncome = (() => { try { return localStorage.getItem(INCOME_KEY) === 'stay' ? 'stay' : 'airbnb'; } catch { return 'airbnb'; } })();
+const isRefund = p => Number(p.amount) < 0;
+const sumEUR = rows => rows.reduce((s, p) => s + payEUR(p), 0);
 let gTab = loadDashboardTab(STR_TAB_KEY, STR_TABS);
 
 // ── Module export ─────────────────────────────────────────────────────────────
@@ -133,16 +142,19 @@ function getStrProps() {
 // flagged `personal` — isCompanyRecord(), same matcher as the other dashboards).
 // Revenue comes back at the selected owner's share of a shared property;
 // nights, ADR and occupancy (getStayPaymentsInRange) stay whole.
-function getPaymentsInRange(start, end, propIds) {
+function getPaymentsInRange(start, end, propIds, basis = gIncome) {
   const coPropIds = gScope === 'all' ? null : companyPropIds();
   const { shareRow } = makeMatchers(gF);
-  return listActivePayments().filter(p =>
+  const paid = listActivePayments().filter(p =>
     p.stream === 'short_term_rental' &&
     p.status === 'paid' &&
-    (p.date || '') >= start && (p.date || '') <= end &&
     p.propertyId && propIds.has(p.propertyId) &&
     (!coPropIds || isCompanyRecord(p, coPropIds))
-  ).map(shareRow);
+  );
+  const rows = basis === 'stay'
+    ? spreadOverStay(paid, start, end)
+    : paid.filter(p => (p.date || '') >= start && (p.date || '') <= end);
+  return rows.map(shareRow);
 }
 // Owner share of one property's money figures (target / pipeline revenue).
 const propShare = propId => makeMatchers(gF).wOwner({ propertyId: propId });
@@ -454,6 +466,20 @@ function getPortfolioData(curRange, cmpRange) {
   const totalOcc   = [...occByProp.values()].reduce((s, v) => s + v.occupied, 0);
   const avgOcc = totalAvail > 0 ? totalOcc / totalAvail * 100 : 0;
 
+  // The same period both ways, so the view can say why its figures differ.
+  const stayRows = getPaymentsInRange(curRange.start, curRange.end, propIds, 'stay');
+  const payoutTotal = sumEUR(getPaymentsInRange(curRange.start, curRange.end, propIds, 'airbnb'));
+  const rateNights = stayPays.reduce((s, p) => s + toEUR(nightlyRate(p) * nightsInRange(p, nightRange), p.currency, p.date) * propShare(p.propertyId), 0);
+  const cleaning = stayRows.filter(p => isReservationNight(p) && p.amount > 0)
+    .reduce((s, p) => s + toEUR(Number(p.airbnbCleaningFee) || 0, p.currency, p.paidDate || p.date) * propShare(p.propertyId), 0);
+  const why = {
+    rateNights, cleaning,
+    extras: sumEUR(stayRows.filter(p => !isReservationNight(p) && p.amount > 0)),
+    refunds: sumEUR(stayRows.filter(isRefund)),
+    stayTotal: sumEUR(stayRows),
+    payoutTotal
+  };
+
   // Comparison range for KPI deltas — same active prop ids. Null when off.
   // cmpPayments is retained (not just reduced to scalars) so drill-downs can
   // show the comparison period's actual records, mirroring `payments` above.
@@ -467,7 +493,7 @@ function getPortfolioData(curRange, cmpRange) {
   }
 
   return {
-    payments, props, revByProp, totalRev, revByMonth, monthKeys, keyIndex,
+    payments, props, revByProp, totalRev, revByMonth, monthKeys, keyIndex, why,
     stayPays, nightRange, cmpStayPays, cmpNightRange,
     targetRevByProp,
     totalNights, avgADR, avgOcc, occByProp, targetRev,
@@ -623,14 +649,14 @@ function buildView() {
   const cmpRange = getComparisonRange(gF, curRange);
   // Memoised (see memoView): a tab switch reuses this instead of
   // recomputing; any data edit, filter/scope change or new day recomputes.
-  const data = memoView('analytics-str', { gF, gScope, curRange, cmpRange }, () => getPortfolioData(curRange, cmpRange));
+  const data = memoView('analytics-str', { gF, gScope, gIncome, curRange, cmpRange }, () => getPortfolioData(curRange, cmpRange));
 
   // ── Page header
   const header = el('div', { style: 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:20px' });
   const titleWrap = el('div');
   titleWrap.appendChild(el('h2', { style: 'margin:0;font-size:20px;font-weight:700' }, 'STR Performance'));
   titleWrap.appendChild(el('p', { style: 'margin:2px 0 0;font-size:13px;color:var(--text-muted)' },
-    `${data.props.length} short-term rental propert${data.props.length !== 1 ? 'ies' : 'y'} · ${data.payments.length} bookings`
+    `${data.props.length} short-term rental propert${data.props.length !== 1 ? 'ies' : 'y'} · ${bookingCount(data.payments)} bookings`
   ));
   header.appendChild(titleWrap);
   _container.appendChild(header);
@@ -643,23 +669,32 @@ function buildView() {
   }, (newState) => { if (newState) Object.assign(gF, newState); rebuildView(); });
   _container.appendChild(filterBar);
 
-  // Scope toggle (Company only / All incl. personal) — same as the other dashboards.
-  const scopeBar = el('div', { style: 'display:flex;align-items:center;gap:8px;margin-bottom:12px' });
-  scopeBar.appendChild(el('span', { style: 'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted)' }, 'Scope'));
-  for (const [val, label] of [['company', 'Company only'], ['all', 'All (incl. personal)']]) {
-    const isActive = gScope === val;
-    const btn = el('button', {
-      style: [
-        'padding:4px 14px;border-radius:14px;border:1px solid;font-size:12px;cursor:pointer;transition:all 120ms',
-        isActive
-          ? 'border-color:var(--accent);background:var(--accent);color:#fff;font-weight:600'
-          : 'border-color:var(--border);background:transparent;color:var(--text-muted)'
-      ].join(';')
-    }, label);
-    btn.onclick = () => { if (gScope !== val) { gScope = val; rebuildView(); } };
-    scopeBar.appendChild(btn);
-  }
-  _container.appendChild(scopeBar);
+  // Scope toggle (Company only / All incl. personal) — same as the other
+  // dashboards — and which month income counts in.
+  const toggleBar = el('div', { style: 'display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap' });
+  const toggle = (title, options, current, pick) => {
+    toggleBar.appendChild(el('span', { style: 'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--text-muted)' }, title));
+    for (const [val, label] of options) {
+      const isActive = current === val;
+      const btn = el('button', {
+        style: [
+          'padding:4px 14px;border-radius:14px;border:1px solid;font-size:12px;cursor:pointer;transition:all 120ms',
+          isActive
+            ? 'border-color:var(--accent);background:var(--accent);color:#fff;font-weight:600'
+            : 'border-color:var(--border);background:transparent;color:var(--text-muted)'
+        ].join(';')
+      }, label);
+      btn.onclick = () => { if (!isActive) { pick(val); rebuildView(); } };
+      toggleBar.appendChild(btn);
+    }
+  };
+  toggle('Scope', [['company', 'Company only'], ['all', 'All (incl. personal)']], gScope, v => { gScope = v; });
+  toggleBar.appendChild(el('span', { style: 'width:12px' }));
+  toggle('Income', [['airbnb', 'Airbnb payouts'], ['stay', 'Spread over stay']], gIncome, v => {
+    gIncome = v;
+    try { localStorage.setItem(INCOME_KEY, v); } catch { /* not remembered */ }
+  });
+  _container.appendChild(toggleBar);
 
   // Comparison line — reuses the shared helper.
   _container.appendChild(buildComparisonLine(curRange, cmpRange));
@@ -677,6 +712,7 @@ function buildView() {
     // occupied/open/blocked split is in the Avg Occupancy tile's drill-down),
     // then the property × month occupancy heatmap.
     _container.appendChild(buildPortfolioKpis(data));
+    _container.appendChild(buildWhyCard(data));
     _container.appendChild(buildRevTrendCard(data));
     _container.appendChild(buildComparisonTable(data, curRange));
     _container.appendChild(buildStrOccupancyHeatmap(data));
@@ -704,21 +740,36 @@ function buildPortfolioKpis(data) {
   grid.appendChild(mkKpiCard({
     label: 'Total Revenue',
     value: formatEUR(totalRev),
-    subtitle: `${rangeLabel} · ${payments.length} bookings`,
+    subtitle: `${rangeLabel} · ${bookingCount(payments)} bookings`,
     delta: hasCmp && prevRev != null ? safePct(totalRev, prevRev) : undefined,
     compLabel: hasCmp ? cmpLabel : undefined,
     compValue: hasCmp && prevRev > 0 ? formatEUR(prevRev) : undefined,
     onClick: () => openRevenueModal(data),
     explain: {
-      title: 'Total Revenue', formula: 'Sum of paid STR payments\' amount, across all filtered properties, dated within the selected period.',
+      title: 'Total Revenue', formula: gIncome === 'stay'
+        ? 'Paid STR payments spread over the nights of their booking; the part falling inside the selected period.'
+        : 'Sum of paid STR payments\' amount, across all filtered properties, dated within the selected period.',
       inputs: [
-        { label: 'Bookings counted', value: String(payments.length) },
+        { label: 'Bookings counted', value: String(bookingCount(payments)) },
         { label: 'Properties', value: String(propCount) },
         { label: 'Total', value: formatEUR(totalRev) }
       ],
       source: 'analytics-str.js:234 getPortfolioData()',
       note: 'Only status:\'paid\' payments count — pending/materialized rows are excluded.'
     }
+  }));
+
+  // Refunds — already inside Total Revenue, shown on their own to be tracked.
+  const refundRows = payments.filter(isRefund);
+  const refunded = -sumEUR(refundRows);
+  const prevRefunded = data.cmpPayments ? -sumEUR(data.cmpPayments.filter(isRefund)) : null;
+  grid.appendChild(mkKpiCard({
+    label: 'Refunds',
+    value: formatEUR(refunded),
+    subtitle: `${bookingCount(refundRows)} refund${bookingCount(refundRows) === 1 ? '' : 's'} · already taken off revenue`,
+    compLabel: hasCmp ? cmpLabel : undefined,
+    compValue: hasCmp && prevRefunded > 0 ? formatEUR(prevRefunded) : undefined,
+    onClick: () => openRevenueDrill(`Refunds — ${rangeLabel}`, refundRows)
   }));
 
   // 2. Nights Sold
@@ -793,6 +844,37 @@ function buildPortfolioKpis(data) {
   }
 
   return grid;
+}
+
+// ── Why average rate × nights is not the revenue ──────────────────────────────
+function buildWhyCard(data) {
+  const { why, totalRev } = data;
+  const stay = gIncome === 'stay';
+  const other = why.stayTotal - why.rateNights - why.cleaning - why.extras - why.refunds;
+  const lines = [
+    ['Average nightly rate × nights sold', why.rateNights],
+    ['Cleaning fees', why.cleaning],
+    ['Extra payouts', why.extras],
+    ['Refunds', why.refunds],
+    ['Other (stays without a rate or dates, rounding)', other],
+    ...(stay ? [] : [['Paid in a different period from the stay', why.payoutTotal - why.stayTotal]])
+  ].filter(([, v], i) => i === 0 || Math.abs(v) >= 0.5);
+  const card = el('div', { class: 'card', style: 'margin-bottom:16px' });
+  card.appendChild(el('div', { class: 'card-header' }, el('div', { class: 'card-title' }, 'Why the figures differ')));
+  const table = el('table', { style: 'border-collapse:collapse;font-size:12px;min-width:360px' });
+  const row = (label, value, bold) => table.appendChild(el('tr', {},
+    el('td', { style: `padding:3px 24px 3px 0;${bold ? 'font-weight:700' : ''}` }, label),
+    el('td', { style: `padding:3px 0;text-align:right;${bold ? 'font-weight:700' : ''}` }, formatEUR(value))));
+  lines.forEach(([label, value]) => row(label, value));
+  row('Total Revenue', totalRev, true);
+  const body = el('div', { style: 'padding:0 16px 12px' }, table);
+  const gap = why.stayTotal - why.payoutTotal;
+  if (stay && Math.abs(gap) >= 0.5) {
+    body.appendChild(el('div', { style: 'font-size:12px;color:var(--text-muted);margin-top:8px' },
+      `Airbnb payouts for this period are ${formatEUR(why.payoutTotal)}: spreading over the stay ${gap > 0 ? 'adds' : 'moves out'} ${formatEUR(Math.abs(gap))}.`));
+  }
+  card.appendChild(body);
+  return card;
 }
 
 // ── Revenue trend chart card ──────────────────────────────────────────────────
@@ -915,7 +997,7 @@ function buildStrOccupancyHeatmap(data) {
             drillDownModal(`${shortName(p.name)} — ${k.label} Bookings`,
               [...monthPays].sort((a, b) => (a.date || '').localeCompare(b.date || '')),
               [
-                { key: 'date', label: 'Date', tip: 'Payment date.', format: v => fmtDate(v) },
+                { key: 'date', label: 'Date', tip: 'Payment date.', format: (v, row) => fmtDate(row.paidDate || v) },
                 { key: 'airbnbNights', label: 'Nights', right: true, tip: 'Nights booked on this payment record.', format: v => v != null ? String(v) : '—' },
                 AMOUNT_COL
               ]
@@ -981,7 +1063,8 @@ function buildComparisonTable(data, curRange) {
       mkTd(nights > 0 ? nights.toString() : '—'),
       mkTd(adr > 0 ? formatEUR(adr, { maxFrac: 0 }) : '—'),
       mkTd(occ.pct.toFixed(1) + '%'),
-      mkTd(pPays.length.toString())
+      mkTd(pPays.some(isRefund) ? formatEUR(-sumEUR(pPays.filter(isRefund))) : '—'),
+      mkTd(bookingCount(pPays).toString())
     );
     tr.onclick = () => openPropertyRangeModal(p.id, curRange);
     return tr;
@@ -995,6 +1078,7 @@ function buildComparisonTable(data, curRange) {
     { label: 'Nights', right: true, tip: 'Nights sold in the selected period (excludes Airbnb payout adjustments, which would double-count nights).' },
     { label: 'Avg ADR', right: true, tip: 'Revenue ÷ nights across this property\'s bookings.' },
     { label: 'Occupancy', right: true, tip: 'Occupied nights ÷ available nights (excludes owner-blocked days) for the selected period.' },
+    { label: 'Refunds', right: true, tip: 'Money refunded, already taken off this property\'s revenue.' },
     { label: 'Bookings', right: true, tip: 'Number of paid payment records for this property in the period.' }
   ].forEach((h, hi) => {
     const th = mkTh(h);
@@ -1116,7 +1200,7 @@ function buildSpotlightContent(propId, curRange) {
     source: 'analytics-str.js:906-908 buildSpotlightContent() (rangeOccupancy():147)',
     note: 'Available excludes owner-blocked nights never sold.'
   }));
-  const bookings = getPaymentsInRange(curRange.start, curRange.end, new Set([propId])).length;
+  const bookings = bookingCount(getPaymentsInRange(curRange.start, curRange.end, new Set([propId])));
   occSummary.appendChild(mkSummaryBox('Bookings', bookings.toString(), curRange.label));
   occBody.appendChild(occSummary);
   occCard.appendChild(occBody);
@@ -1366,7 +1450,7 @@ function openRevenueModal(data) {
 
   const revExplain = {
     title: 'Total Revenue', formula: 'Sum of paid STR payments\' amount, across all filtered properties, in the selected period.',
-    inputs: [{ label: 'Bookings counted', value: String(payments.length) }, { label: 'Total', value: formatEUR(totalRev) }],
+    inputs: [{ label: 'Bookings counted', value: String(bookingCount(payments)) }, { label: 'Total', value: formatEUR(totalRev) }],
     source: 'analytics-str.js:234 getPortfolioData()',
     note: 'Only status:\'paid\' payments count.'
   };
@@ -1382,9 +1466,9 @@ function openRevenueModal(data) {
         explain: revExplain
       },
       { label: 'Bookings',
-        curVal: mkDrillValue(payments.length.toString(), () =>
+        curVal: mkDrillValue(bookingCount(payments).toString(), () =>
           openRevenueDrill(`STR Revenue — ${data.rangeLabel}`, payments)),
-        cmpVal: mkDrillValue(cmpPayments.length.toString(), () =>
+        cmpVal: mkDrillValue(bookingCount(cmpPayments).toString(), () =>
           openRevenueDrill(`STR Revenue — ${cmpLabel}`, cmpPayments))
       }
     ], 'Current Period', cmpLabel));
@@ -1396,7 +1480,7 @@ function openRevenueModal(data) {
         explain: revExplain
       },
       { label: 'Bookings',
-        value: mkDrillValue(payments.length.toString(), () =>
+        value: mkDrillValue(bookingCount(payments).toString(), () =>
           openRevenueDrill(`STR Revenue — ${data.rangeLabel}`, payments))
       }
     ], 2));
@@ -1419,10 +1503,10 @@ function openRevenueModal(data) {
           ? mkDrillValue(formatEUR(rev), () => openRevenueDrill(`${shortName(p.name)} — Revenue`, pPays, false))
           : formatEUR(rev),
         totalRev > 0 ? (rev / totalRev * 100).toFixed(1) + '%' : '—',
-        pPays.length.toString()
+        bookingCount(pPays).toString()
       ];
     }),
-    ['Total', formatEUR(totalRev), totalRev > 0 ? '100%' : '—', String(payments.length)],
+    ['Total', formatEUR(totalRev), totalRev > 0 ? '100%' : '—', String(bookingCount(payments))],
     { highlight: 1 }
   ));
 
@@ -1436,7 +1520,7 @@ function openRevenueModal(data) {
       { label: 'Amount', tip: 'Paid amount for this record.' }
     ],
     top.map(p => [
-      p.date || '—',
+      p.paidDate || p.date || '—',
       shortName(byId('properties', p.propertyId)?.name || '—'),
       (p.airbnbNights || '—').toString(),
       formatEUR(payEUR(p))
@@ -1687,7 +1771,7 @@ function openPropertyRangeModal(propId, curRange) {
   const prop = byId('properties', propId);
   const { months, totalRev, totalNights, avgADR, targetRev } = getSpotlightData(propId, curRange);
   const pays = getPaymentsInRange(curRange.start, curRange.end, new Set([propId]));
-  const bookings = pays.length;
+  const bookings = bookingCount(pays);
   const occupiedTotal = months.reduce((s, m) => s + m.occupied, 0);
   const availTotal    = months.reduce((s, m) => s + m.available, 0);
   const periodOccPct  = availTotal > 0 ? occupiedTotal / availTotal * 100 : 0;
@@ -1747,6 +1831,7 @@ function openPropertyRangeModal(propId, curRange) {
     [
       { label: 'Month', tip: 'Calendar month.' },
       { label: 'Revenue', right: true, tip: 'Sum of paid payments for this property in this month.' },
+      { label: 'Refunds', right: true, tip: 'Money refunded, already taken off the month\'s revenue.' },
       { label: 'Achieved ADR', right: true, tip: 'This month\'s revenue-per-night from bookings: Σ(rate×nights) ÷ nights.' },
       { label: 'Target ADR', right: true, tip: 'Confirmed strRateTargets ADR for this property/month, if set.' },
       { label: 'Occupied', right: true, tip: 'Occupied nights (sold or Airbnb-"Reserved") this month.' },
@@ -1760,6 +1845,7 @@ function openPropertyRangeModal(propId, curRange) {
         m.rev > 0
           ? mkDrillValue(formatEUR(m.rev, { maxFrac: 0 }), () => openRevenueDrill(`${shortName(prop?.name || '')} — ${m.label} Revenue`, moPays, false))
           : '—',
+        moPays.some(isRefund) ? formatEUR(-sumEUR(moPays.filter(isRefund))) : '—',
         m.adr > 0 ? formatEUR(m.adr, { maxFrac: 0 }) : '—',
         m.target != null ? formatEUR(m.target, { maxFrac: 0 }) : '—',
         m.occupied.toString(),
@@ -1767,7 +1853,7 @@ function openPropertyRangeModal(propId, curRange) {
         m.available > 0 ? m.occ.toFixed(1) + '%' : '—'
       ];
     }),
-    ['Total', formatEUR(totalRev, { maxFrac: 0 }), avgADR > 0 ? formatEUR(avgADR, { maxFrac: 0 }) : '—', '', occupiedTotal, availTotal, availTotal > 0 ? periodOccPct.toFixed(1) + '%' : '—'],
+    ['Total', formatEUR(totalRev, { maxFrac: 0 }), formatEUR(-sumEUR(pays.filter(isRefund))), avgADR > 0 ? formatEUR(avgADR, { maxFrac: 0 }) : '—', '', occupiedTotal, availTotal, availTotal > 0 ? periodOccPct.toFixed(1) + '%' : '—'],
     { highlight: 1 }
   ));
 
@@ -1780,6 +1866,8 @@ function openMonthRevenueModal(monthIdx, data) {
   if (!k) return;
   const moPays = payments.filter(p => (p.date || '').startsWith(k.key));
   const moRev  = moPays.reduce((s, p) => s + payEUR(p), 0);
+  const moEnd = `${k.key}-${String(daysInMonth(+k.key.slice(0, 4), +k.key.slice(5, 7) - 1)).padStart(2, '0')}`;
+  const moRange = { start: `${k.key}-01` > data.nightRange.start ? `${k.key}-01` : data.nightRange.start, end: moEnd < data.nightRange.end ? moEnd : data.nightRange.end };
 
   const body = el('div', { style: 'display:flex;flex-direction:column;gap:16px' });
   body.appendChild(mkSummaryGrid([
@@ -1788,12 +1876,12 @@ function openMonthRevenueModal(monthIdx, data) {
         openRevenueDrill(`${k.label} — All Bookings`, moPays)),
       explain: {
         title: 'Total Revenue', formula: 'Sum of paid STR payments\' amount dated within this month, across all filtered properties.',
-        inputs: [{ label: 'Bookings counted', value: String(moPays.length) }, { label: 'Total', value: formatEUR(moRev) }],
+        inputs: [{ label: 'Bookings counted', value: String(bookingCount(moPays)) }, { label: 'Total', value: formatEUR(moRev) }],
         source: 'analytics-str.js:1419-1420 openMonthRevenueModal()'
       }
     },
     { label: 'Bookings',
-      value: mkDrillValue(moPays.length.toString(), () =>
+      value: mkDrillValue(bookingCount(moPays).toString(), () =>
         openRevenueDrill(`${k.label} — All Bookings`, moPays))
     }
   ], 2));
@@ -1808,8 +1896,8 @@ function openMonthRevenueModal(monthIdx, data) {
     const propRows = [...byProp.entries()].map(([propId, pays]) => ({
       name: shortName(byId('properties', propId)?.name || '—'),
       rev: pays.reduce((s, p) => s + payEUR(p), 0),
-      nights: sumNights(pays),
-      count: pays.length,
+      nights: sumNights(rowsOfProp(data.stayPays, propId), moRange),
+      count: bookingCount(pays),
       pays
     })).sort((a, b) => b.rev - a.rev);
 
@@ -1825,13 +1913,13 @@ function openMonthRevenueModal(monthIdx, data) {
         r.name, r.count.toString(), r.nights > 0 ? r.nights.toString() : '—',
         mkDrillValue(formatEUR(r.rev), () => openRevenueDrill(`${r.name} — ${k.label} Revenue`, r.pays, false))
       ]),
-      ['Total', moPays.length.toString(), propRows.reduce((s, r) => s + r.nights, 0).toString(), formatEUR(moRev)],
+      ['Total', bookingCount(moPays).toString(), propRows.reduce((s, r) => s + r.nights, 0).toString(), formatEUR(moRev)],
       { highlight: 3 }
     ));
 
     const footer = el('div', { style: 'margin-top:4px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.08);display:flex;justify-content:space-between;align-items:center' });
     footer.appendChild(el('div', { style: 'font-size:12px;color:var(--text-muted)' },
-      `${moPays.length} booking${moPays.length === 1 ? '' : 's'} across ${propRows.length} propert${propRows.length !== 1 ? 'ies' : 'y'}`));
+      `${bookingCount(moPays)} booking${bookingCount(moPays) === 1 ? '' : 's'} across ${propRows.length} propert${propRows.length !== 1 ? 'ies' : 'y'}`));
     const link = el('a', { style: 'font-size:12px;cursor:pointer;color:var(--accent)' }, 'View all bookings →');
     link.onclick = () => {
       drillDownModal(`${k.label} — All Bookings`,
