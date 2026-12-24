@@ -105,6 +105,46 @@ export function matchCompletedRows(items, records) {
   });
 }
 
+const isLongStayRow = row => rowKind(row) === 'reservation' && (row.nights || 0) >= LONG_STAY_NIGHTS;
+
+// Could this stored payment be the same payout as the line? Always yes outside
+// long stays, where payouts about a month apart are different instalments.
+export function samePayoutSlot(p, row) {
+  const long = isLongStayRow(row) || (rowKind(row) === 'reservation' && (p.airbnbNights || 0) >= LONG_STAY_NIGHTS);
+  return !long || !p.date || !row.date || gapDays(p.date, row.date) <= SLIP_DAYS;
+}
+
+// The keys the lines of an upcoming-payouts export are stored under. `items` is
+// [{ row, paidDate }] (paidDate: when the stay already has a paid record);
+// returns the rows in the same order. A long stay can list several unpaid
+// instalments at once, and each needs a key of its own.
+export function keyPendingRows(items, records) {
+  const pending = records.filter(p => p.source === 'airbnb' && p.status === 'pending' && p.airbnbKey);
+  const claimed = new Set();
+  const usedKeys = new Set();
+  const out = items.map(x => x.row);
+  const order = items.map((_, i) => i).sort((a, b) => String(out[a].date).localeCompare(String(out[b].date)));
+  for (const i of order) {
+    const { row, paidDate } = items[i];
+    if (!row.airbnbKey) continue;
+    if (paidDate) {
+      if (isLaterInstalment(row, paidDate)) out[i] = asInstalment(row);
+    } else if (isLongStayRow(row)) {
+      const mine = pending.filter(p => baseKey(p.airbnbKey) === row.airbnbKey);
+      const hit = mine.filter(p => !claimed.has(p) && p.date && samePayoutSlot(p, row))
+        .sort((a, b) => gapDays(a.date, row.date) - gapDays(b.date, row.date))[0];
+      if (hit) {
+        claimed.add(hit);
+        out[i] = { ...row, airbnbKey: hit.airbnbKey };
+      } else if (usedKeys.has(row.airbnbKey) || mine.some(p => p.airbnbKey === row.airbnbKey && p.date)) {
+        out[i] = asInstalment(row);
+      }
+    }
+    usedKeys.add(out[i].airbnbKey);
+  }
+  return out;
+}
+
 // One entry per stay: the instalments of a long stay added together, so its
 // nights are counted once. Other records pass through unchanged.
 const SUMMED = ['amount', 'airbnbGrossEarnings', 'airbnbServiceFee', 'airbnbCleaningFee',

@@ -6,7 +6,8 @@
 //                                       date, or up to the day before a new
 //                                       tenant pays (full period when the lease
 //                                       has pro-rating off)
-//   − already paid for it
+//   − already paid for it (other currencies converted to the lease's, at that
+//     year's rate)
 //     → paid more than due: refunded    → paid less: still owed
 //   + rent already paid for later months (refunded in full — to keep some of
 //     it, raise the rent due for the last period)
@@ -19,7 +20,7 @@
 // 'deposit_withheld' revenue. applyTermination() also saves the confirmed
 // figures on the tenant (`terminationSettlement`), which generatePaymentSchedule
 // reads (`rentDue`). Confirming again replaces the earlier settlement records.
-import { listActive, generatePaymentSchedule, leaseRentPeriods, isRentPayment, isRentFlow, rentMonthOf, upsert, softDelete, newId, byId } from './data.js';
+import { listActive, generatePaymentSchedule, leaseRentPeriods, isRentPayment, isRentFlow, rentMonthOf, upsert, softDelete, newId, byId, toEUR } from './data.js';
 import { addDaysYmd, diffDaysYmd } from './dates.js';
 
 const r2 = n => Math.round(n * 100) / 100;
@@ -30,6 +31,11 @@ const shortfallTolerance = amt => Math.max(1, amt * 0.02);
 // edits: { 'YYYY-MM': amount } — the user's own figures. For the last rent
 // period it is the TOTAL rent due; for an earlier month, what is still owed.
 // excludeIds: records of the settlement being replaced.
+//
+// A payment with no tenant on it may be someone else's: it is left out (and
+// listed in `untagged`) when another lease of the property covers that month,
+// or the month is after the last rent period. It is never refunded to the
+// leaving tenant unless it is tagged as theirs.
 export function computeSettlement({ tenant, termDate, replacementFrom = '', edits = {}, deductions = [], includeUnpaidRent = true, excludeIds = [] }) {
   const prop = byId('properties', tenant.propertyId);
   const periods = prop ? leaseRentPeriods(tenant) : [];
@@ -37,13 +43,32 @@ export function computeSettlement({ tenant, termDate, replacementFrom = '', edit
   const skip = new Set(excludeIds);
   const flows = listActive('payments').filter(p => p.propertyId === tenant.propertyId && p.status === 'paid' &&
     isRentFlow(p) && !skip.has(p.id) && (!p.tenantId || p.tenantId === tenant.id));
+  const currency = tenant.currency || prop?.currency || 'EUR';
+  const otherLeases = listActive('tenants').filter(t => t.propertyId === tenant.propertyId && t.id !== tenant.id);
+  const coveredByOther = mk => otherLeases.some(t => (t.leaseStartDate || '').slice(0, 7) <= mk &&
+    mk <= (t.terminationDate || t.leaseEndDate || '9999-12').slice(0, 7));
+  const lastMonth = period?.monthKey || termDate.slice(0, 7);
+  const isTheirs = p => !!p.tenantId || (rentMonthOf(p) <= lastMonth && !coveredByOther(rentMonthOf(p)));
+  const untagged = flows.filter(p => !isTheirs(p) && rentMonthOf(p) >= (tenant.leaseStartDate || '').slice(0, 7))
+    .map(p => ({ id: p.id, monthKey: rentMonthOf(p), date: p.date, amount: p.amount, currency: p.currency || currency }));
+  const unconverted = new Set();
+  // A payment's amount in the lease's currency.
+  const inLease = p => {
+    const amount = Number(p.amount) || 0;
+    if (!p.currency || p.currency === currency || !amount) return amount;
+    const year = Number(rentMonthOf(p).slice(0, 4));
+    const from = toEUR(1, p.currency, year), to = toEUR(1, currency, year);
+    if (!from || !to) { unconverted.add(p.currency === 'EUR' ? currency : p.currency); return 0; }
+    return amount * from / to;
+  };
+  const mine = flows.filter(isTheirs);
   // Months the settlement being replaced had put money against.
   const redo = new Set(listActive('payments').filter(p => skip.has(p.id)).map(rentMonthOf));
-  const paidFor = mk => r2(sum(flows.filter(p => rentMonthOf(p) === mk), p => p.amount));
+  const paidFor = mk => r2(sum(mine.filter(p => rentMonthOf(p) === mk), inLease));
   const edited = mk => (edits[mk] === undefined || edits[mk] === '' ? null : r2(Math.max(0, Number(edits[mk]) || 0)));
 
   const out = {
-    currency: tenant.currency || prop?.currency || 'EUR',
+    currency, untagged, unconverted: [],
     termDate, replacementFrom, edits: { ...edits }, period: null, rentRows: [], aheadRows: [], rentDue: [],
     refund: 0, deductions: [], deposit: Number(tenant.deposit) || 0, includeUnpaidRent, changed: false
   };
@@ -54,7 +79,7 @@ export function computeSettlement({ tenant, termDate, replacementFrom = '', edit
     for (const e of sched) {
       if ((period && e.monthKey >= period.monthKey) || e.date >= termDate) continue;
       const full = periods.find(x => x.monthKey === e.monthKey)?.amount ?? e.amount;
-      const rentPaid = sum(flows.filter(p => isRentPayment(p) && rentMonthOf(p) === e.monthKey), p => p.amount);
+      const rentPaid = sum(mine.filter(p => isRentPayment(p) && rentMonthOf(p) === e.monthKey), inLease);
       const own = edited(e.monthKey);
       // Not due yet and nothing paid: the schedule carries on expecting it.
       if (own === null && !e.overdue && !e.settled && !redo.has(e.monthKey)) continue;
@@ -76,19 +101,29 @@ export function computeSettlement({ tenant, termDate, replacementFrom = '', edit
     const suggestedDue = tenant.prorateRent === false ? period.amount : r2(period.amount * chargedDays / days);
     const due = edited(period.monthKey) ?? suggestedDue;
     if (due !== suggestedDue) out.changed = true;
-    const paid = paidFor(period.monthKey);
+    // Rent paid in another currency rarely converts to the exact figure: a
+    // full month within the rounding tolerance counts as the full month.
+    let paid = paidFor(period.monthKey);
+    const converted = mine.some(p => rentMonthOf(p) === period.monthKey && p.currency && p.currency !== currency);
+    let fxGap = 0;
+    if (converted && Math.abs(period.amount - paid) <= shortfallTolerance(period.amount)) {
+      fxGap = r2(period.amount - paid);
+      paid = period.amount;
+    }
     out.period = {
       from: period.covFrom, to: period.covTo, monthKey: period.monthKey, fullAmount: period.amount,
       paid, days, chargedDays, suggestedDue, due
     };
-    out.rentDue.push({ monthKey: period.monthKey, amount: due });
+    // The saved figure is less the gap, so the schedule agrees the month is settled.
+    out.rentDue.push({ monthKey: period.monthKey, amount: r2(Math.max(0, due - fxGap)) });
     if (paid > due) out.refund = r2(paid - due);
     else if (due > paid) out.rentRows.push({ kind: 'rent', monthKey: period.monthKey, reason: `Rent still due for ${period.monthKey}`, amount: r2(due - paid), suggested: r2(Math.max(0, suggestedDue - paid)), final: true });
     // Money already received for months after the last period goes back.
-    const later = [...new Set(flows.map(rentMonthOf))].filter(mk => mk > period.monthKey).sort();
+    const later = [...new Set(mine.map(rentMonthOf))].filter(mk => mk > period.monthKey).sort();
     out.aheadRows = later.map(mk => ({ monthKey: mk, amount: paidFor(mk) })).filter(r => r.amount > 0);
   }
   out.rentRows.sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+  out.unconverted = [...unconverted];
 
   out.deductions = deductions.filter(d => Number(d.amount) > 0).map(d => ({ reason: String(d.reason || '').trim() || 'Deduction', amount: r2(Number(d.amount)) }));
   out.totalRefund = r2(out.refund + sum(out.aheadRows, r => r.amount));

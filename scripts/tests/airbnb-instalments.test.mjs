@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isLaterInstalment, asInstalment, isInstalmentKey, baseKey, matchCompletedRows, combineInstalments } from '../../js/core/airbnb-instalments.js';
+import { isLaterInstalment, asInstalment, isInstalmentKey, baseKey, matchCompletedRows, combineInstalments, keyPendingRows } from '../../js/core/airbnb-instalments.js';
 
 const row = { date: '2030-02-10', nights: 40, airbnbKey: 'CODE|2030-01-05|2030-02-14' };
 
@@ -99,4 +99,28 @@ test('an older combined record is split again by re-importing both lines', () =>
 test('refunds are not merged into the stay', () => {
   const records = [stored(booked), stored(refund)];
   assert.deepEqual(combineInstalments(records), records);
+});
+
+// ── Upcoming payouts ─────────────────────────────────────────────────────────
+const up = (date, amount, nights = 70) => ({
+  date, amount, type: 'Reservation', nights, confirmationCode: 'L', checkIn: '2030-01-05', checkOut: '2030-03-16',
+  airbnbKey: 'L|2030-01-05|2030-03-16'
+});
+const waiting = (r, key = r.airbnbKey) => ({ source: 'airbnb', status: 'pending', date: r.date, amount: r.amount, airbnbNights: r.nights, airbnbKey: key });
+const keys = (rows, records, paidDate = null) => keyPendingRows(rows.map(row => ({ row, paidDate })), records).map(r => r.airbnbKey);
+
+test('two unpaid instalments of a long stay each get their own key', () => {
+  const base = up('2030-02-02', 1500).airbnbKey;
+  assert.deepEqual(keys([up('2030-02-02', 1500), up('2030-03-04', 1400)], []), [base, `${base}|inst:2030-03`]);
+  // row order in the file does not matter, and importing again changes nothing
+  const stored = [waiting(up('2030-02-02', 1500)), waiting(up('2030-03-04', 1400), `${base}|inst:2030-03`)];
+  assert.deepEqual(keys([up('2030-03-04', 1400), up('2030-02-02', 1500)], stored), [`${base}|inst:2030-03`, base]);
+  // only the second is listed while the first still waits: it must not overwrite it
+  assert.deepEqual(keys([up('2030-03-04', 1400)], [waiting(up('2030-02-02', 1500))]), [`${base}|inst:2030-03`]);
+});
+
+test('a short stay keeps its one key, and a slipped date is the same payout', () => {
+  const short = up('2030-02-02', 300, 5);
+  assert.deepEqual(keys([short], [waiting(up('2030-01-06', 300, 5))]), [short.airbnbKey]);
+  assert.deepEqual(keys([up('2030-02-09', 1500)], [waiting(up('2030-02-02', 1500))]), [short.airbnbKey]);
 });

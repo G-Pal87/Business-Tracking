@@ -5,7 +5,7 @@ import { historyButton } from './activity.js';
 import { upsert, softDelete, listActive, listActivePayments, byId, newId, formatMoney, formatEUR, toEUR, generatePaymentSchedule, getOrCreateForecast, getForecastEntries, upsertForecastEntry, applyReservationExpenseRules, removeReservationExpenses, deletePayment, setVendorCollection, vendorUsualCategory, buildGeneratedExpenseIndex, buildGeneratedExpenseCategoryIndex, buildReservationExpenseRefMap, formatRuleConflictWarning, getPeopleOwners, getPersonName, getContractExpiryFlag, dataStamp, sameDataStamp } from '../core/data.js';
 import { CURRENCIES, PAYMENT_STATUSES, STREAMS, AIRBNB_GUEST_FEE_PCT, AIRBNB_TAX_PCT, EXPENSE_CATEGORIES } from '../core/config.js';
 import { bookingFeeModel } from '../core/airbnb-fees.js';
-import { isLaterInstalment, asInstalment, isInstalmentKey, baseKey, rowKind, recordKind, samePayout, matchCompletedRows } from '../core/airbnb-instalments.js';
+import { isLaterInstalment, isInstalmentKey, baseKey, rowKind, recordKind, samePayout, matchCompletedRows, keyPendingRows, samePayoutSlot } from '../core/airbnb-instalments.js';
 import { mkTh, mkExplainButton } from './analytics-helpers.js';
 import { navigate } from '../core/router.js';
 import { todayYmd, localYmd, diffDaysYmd } from '../core/dates.js';
@@ -1666,10 +1666,25 @@ export function openPaymentForm(existing, { defaults = {}, onSaved } = {}) {
   const syncRentMonthRow = () => { rentMonthRow.style.display = isLtProp() ? '' : 'none'; };
   syncRentMonthRow();
 
+  // Whose rent it is — the move-out settlement only refunds a tenant money
+  // that is tagged as theirs or clearly from their own months.
+  const tenantS = select([], '');
+  const tenantRow = formRow('Tenant', tenantS);
+  body.insertBefore(tenantRow, personalRow);
+  const fillTenants = () => {
+    const mine = listActive('tenants').filter(t => t.propertyId === propS.value);
+    tenantS.innerHTML = '';
+    for (const o of [{ id: '', name: '— not set —' }, ...mine]) tenantS.appendChild(el('option', { value: o.id }, o.name));
+    tenantS.value = mine.some(t => t.id === r.tenantId) ? r.tenantId : '';
+    tenantRow.style.display = isLtProp() ? '' : 'none';
+  };
+  fillTenants();
+
   propS.onchange = () => {
     const p = byId('properties', propS.value);
     if (p) { currencyS.value = p.currency; }
     syncRentMonthRow();
+    fillTenants();
     coll.setDefaultProperty(propS.value);
   };
 
@@ -1723,6 +1738,10 @@ export function openPaymentForm(existing, { defaults = {}, onSaved } = {}) {
       r.rentMonth = rentMonthI.value;
     } else {
       delete r.rentMonth;
+    }
+    if (isLtProp()) {
+      if (tenantS.value) r.tenantId = tenantS.value;
+      else delete r.tenantId;
     }
     // Keep any existing vendor-collection link fields from the stored record.
     upsert('payments', r);
@@ -1959,7 +1978,11 @@ function openCSVImport() {
       const paidByCodePreview = buildPaidByCode(allPays);
 
       const addedRows = [], skippedRows = [], materializedRows = [];
-      for (const row of rows) {
+      const keyed = keyPendingRows(rows.map(row => {
+        const pid = findProp(row.listing)?.id;
+        return { row, paidDate: pid ? findPaidMatchForRow(paidByCodePreview, row, pid)?.date : null };
+      }), allPays);
+      for (const [i, row] of rows.entries()) {
         const pmatch = findProp(row.listing);
         if (!pmatch) {
           skippedRows.push({ ...row, propName: '—', reason: `No property matches listing "${row.listing || '—'}" — check property mapping` });
@@ -1967,12 +1990,11 @@ function openCSVImport() {
         }
         const entry = { ...row, propName: pmatch.name, currency: row.currency || pmatch.currency };
         const paid = findPaidMatchForRow(paidByCodePreview, row, pmatch.id);
-        const later = paid && isLaterInstalment(row, paid.date);
-        if (paid && !later) {
+        if (paid && !isLaterInstalment(row, paid.date)) {
           materializedRows.push({ ...entry, reason: 'Confirmation code is already recorded as paid — marked as materialized instead of pending' });
           continue;
         }
-        const key = later ? asInstalment(row).airbnbKey : row.airbnbKey;
+        const key = keyed[i].airbnbKey;
         const exists = key ? existingKeySet.has(key) : false;
         if (!exists) addedRows.push({ ...entry, reason: 'No existing pending payment matches this Airbnb key — recorded as a new pending reservation' });
       }
@@ -2214,7 +2236,7 @@ function openCSVImport() {
           const pendings = (pendingByCode.get(row.confirmationCode) || [])
             .filter(p => p.id !== pay.id && staysOverlap(p.airbnbCheckIn, p.airbnbCheckOut, row.checkIn, row.checkOut)
               && recordKind(p) === rowKind(row)
-              && !isLaterInstalment({ date: p.date, nights: p.airbnbNights }, pay.date));
+              && samePayoutSlot(p, row));
           for (const pending of pendings) {
             const pendingMonthKey = (pending.airbnbCheckIn || pending.date || '').slice(0, 7);
             upsert('payments', {
@@ -2303,12 +2325,17 @@ function openCSVImport() {
       const genIndexP = buildGeneratedExpenseIndex();
       const dupRefMapP = buildReservationExpenseRefMap();
 
-      for (const csvRow of rows) {
+      const keyedRows = keyPendingRows(rows.map(row => {
+        const pid = findProp(row.listing)?.id;
+        return { row, paidDate: pid ? findPaidMatchForRow(paidByCodeP, row, pid)?.date : null };
+      }), listActivePayments());
+
+      for (const [i, csvRow] of rows.entries()) {
         const matched = findProp(csvRow.listing);
         if (!matched) continue;
         const paid = findPaidMatchForRow(paidByCodeP, csvRow, matched.id);
-        const later = !!paid && isLaterInstalment(csvRow, paid.date);
-        const row = later ? asInstalment(csvRow) : csvRow;
+        const row = keyedRows[i];
+        const later = isInstalmentKey(row.airbnbKey);
 
         // Dedup: prefer airbnbKey match; fall back to confirmationCode (airbnbRef)
         // for payments imported before the airbnbKey field was introduced.
@@ -2328,7 +2355,7 @@ function openCSVImport() {
         let existingByRef = null;
         if (!existingByKey && row.confirmationCode) {
           const candidates = (pendingByRefP.get(row.confirmationCode) || [])
-            .filter(p => isInstalmentKey(p.airbnbKey) === later && recordKind(p) === rowKind(row));
+            .filter(p => isInstalmentKey(p.airbnbKey) === later && recordKind(p) === rowKind(row) && samePayoutSlot(p, row));
           if (candidates.length > 0) {
             // More than one already exists for this booking (see
             // pendingByRefP's comment above) — consolidate onto one and
@@ -2862,7 +2889,11 @@ function syncAirbnbForecastEntry(payment) {
     const whole = findAirbnbForecastEntry(fc.id, monthKey, base);
     const paid = listActivePayments().filter(p => p.status === 'paid' && p.airbnbKey === base)
       .reduce((s, p) => s + toEUR(p.amount, p.currency, p.date), 0);
-    if (whole && whole.amount >= paid + amount - 1) return;
+    // Money the whole-stay line already stands for: what was paid, and the
+    // instalment still waiting under the stay's own key.
+    const waiting = listActivePayments().filter(p => p.status === 'pending' && p.airbnbKey === base)
+      .reduce((s, p) => s + toEUR(p.amount, p.currency, p.date), 0);
+    if (whole && whole.amount >= paid + waiting + amount - 1) return;
   }
   upsertForecastEntry(fc.id, monthKey, {
     id: existing?.id, bookingKey: payment.airbnbKey, amount, auto: true, bookingStatus: 'pending',

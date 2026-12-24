@@ -705,6 +705,9 @@ function openTerminationModal(tenant, onSave) {
       ? line('Tenant owes', money(s.tenantOwes), true)
       : line('To give back', money(s.toGiveBack), true));
     if (s.stillOwedRent) breakdown.appendChild(line('Rent still owed, not taken from the deposit', money(s.stillOwedRent)));
+    const warn = text => breakdown.appendChild(el('div', { style: 'color:var(--warning);font-size:12px;margin-top:6px' }, text));
+    for (const u of s.untagged) warn(`Not counted: ${formatMoney(u.amount, u.currency)} for ${u.monthKey} has no tenant on it. If ${tenant.name} paid it, set the tenant on that payment first.`);
+    if (s.unconverted.length) warn(`Payments in ${s.unconverted.join(', ')} are not counted: add the exchange rate in Settings first.`);
   }
   // A new date is a new calculation: drop figures typed for the old one.
   const onDate = () => { for (const k of Object.keys(edits)) delete edits[k]; recalc(); };

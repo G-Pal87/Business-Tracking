@@ -1,4 +1,4 @@
-// Time Off module — tracks days off for FTE-style engagements (e.g. C TWO)
+// Time Off module — tracks days off for FTE-style engagements
 // and drives the monthly worked-days invoice.
 //
 // Billing model:
@@ -13,7 +13,7 @@
 //     quota automatically rolled forward from every fully-completed year since
 //     eng.quotaStartYear (live/derived — see computeCarryBank; nothing is ever written for
 //     this, unlike an explicit carry_out). Defaults to the current year for any engagement
-//     that hasn't set one, so a year with no logged entries is never mistaken for "38 unused
+//     that hasn't set one, so a year with no logged entries is never mistaken for a full quota of unused
 //     days" when it may just be a year that predates this app / wasn't tracked at all.
 import { el, openModal, closeModal, confirmDialog, toast, select, input, formRow, textarea, button, fmtDate, today, addDays } from '../core/ui.js';
 import { upsert, softDelete, listActive, newId, byId, formatMoney, getPersonName, patchSettings } from '../core/data.js';
@@ -36,29 +36,6 @@ const EARLIEST_VIEWABLE_YEAR = 2024;
 
 function engagements() {
   return (state.db.settings?.engagements || []).filter(e => e.active !== false);
-}
-
-// Auto-seed a default C TWO engagement if none exists yet.
-function ensureDefaultEngagement() {
-  const list = state.db.settings?.engagements || [];
-  if (list.length > 0) return;
-  const ctwo = listActive('clients').find(c => (c.billingCode || '').toUpperCase() === 'CTWO')
-            || listActive('clients').find(c => /c\s*two/i.test(c.name || ''));
-  const giorgos = (state.db.people || []).find(p => p.legacyKey === 'you')
-               || (state.db.people || []).find(p => /giorgos/i.test(p.name || ''));
-  patchSettings({
-    engagements: [{
-      id: newId('eng'),
-      clientId: ctwo?.id || '',
-      personId: giorgos?.id || '',
-      dailyRate: 670,
-      currency: ctwo?.currency || 'EUR',
-      annualQuota: 38,
-      quotaStartYear: new Date().getFullYear(),
-      workingDays: 'mon-fri',
-      active: true,
-    }],
-  });
 }
 
 // ── Date / billing math ─────────────────────────────────────────────────────
@@ -180,12 +157,13 @@ export default {
 let selectedYear = new Date().getFullYear();
 
 function build() {
-  ensureDefaultEngagement();
   const wrap = el('div', { class: 'view active' });
   const engs = engagements();
 
   if (engs.length === 0) {
-    wrap.appendChild(el('div', { class: 'empty' }, 'No engagement configured. Add a client with billing code "CTWO" first.'));
+    const canSetUp = listActive('clients').length > 0;
+    wrap.appendChild(el('div', { class: 'empty' }, canSetUp ? 'No engagement set up yet.' : 'No engagement set up yet. Add a client first.'));
+    if (canSetUp) wrap.appendChild(button('Set up engagement', { variant: 'primary', onClick: () => openEngagementForm({ id: newId('eng'), active: true, workingDays: 'mon-fri' }) }));
     return wrap;
   }
 
@@ -628,8 +606,8 @@ function openEngagementForm(eng) {
   const clientS = select(clients.map(c => ({ value: c.id, label: c.name })), e.clientId || (clients[0]?.id || ''));
   const people = (state.db.people || []).filter(p => p.active !== false);
   const personS = select(people.map(p => ({ value: p.id, label: p.name })), e.personId || (people[0]?.id || ''));
-  const rateI = input({ type: 'number', value: e.dailyRate, min: 0, step: 1 });
-  const quotaI = input({ type: 'number', value: e.annualQuota, min: 0, step: 0.5 });
+  const rateI = input({ type: 'number', value: e.dailyRate ?? '', min: 0, step: 1 });
+  const quotaI = input({ type: 'number', value: e.annualQuota ?? '', min: 0, step: 0.5 });
   const curS = select([{ value: 'EUR', label: 'EUR' }, { value: 'HUF', label: 'HUF' }], e.currency || 'EUR');
   const quotaYearI = input({ type: 'number', value: e.quotaStartYear ?? new Date().getFullYear(), min: 2000, step: 1 });
 
@@ -640,9 +618,11 @@ function openEngagementForm(eng) {
     'Unused quota from this year onward auto-rolls into the carry bank once each year ends. Years before this never contribute, even if nothing was logged for them.'));
 
   const save = button('Save', { variant: 'primary', onClick: () => {
-    const list = state.db.settings.engagements.map(x => x.id === e.id
-      ? { ...x, clientId: clientS.value, personId: personS.value, dailyRate: Number(rateI.value) || 0, annualQuota: Number(quotaI.value) || 0, currency: curS.value, quotaStartYear: Number(quotaYearI.value) || new Date().getFullYear() }
-      : x);
+    const current = state.db.settings?.engagements || [];
+    const values = { clientId: clientS.value, personId: personS.value, dailyRate: Number(rateI.value) || 0, annualQuota: Number(quotaI.value) || 0, currency: curS.value, quotaStartYear: Number(quotaYearI.value) || new Date().getFullYear() };
+    const list = current.some(x => x.id === e.id)
+      ? current.map(x => x.id === e.id ? { ...x, ...values } : x)
+      : [...current, { ...e, ...values }];
     patchSettings({ engagements: list });
     toast('Engagement updated', 'success');
     closeModal();

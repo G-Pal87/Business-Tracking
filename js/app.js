@@ -769,6 +769,7 @@ async function boot() {
 
   if (loaded && haveLocalCache && state.github.owner && state.github.repo) {
     (async () => {
+      let remoteApplied = false; // true once the pulled data is in state.db
       try {
         const remoteDb = (await takeEarlyFetch()) || await github.fetchDb();
         // Merge against the CURRENT state.db, not the pre-login snapshot:
@@ -800,6 +801,7 @@ async function boot() {
           // is deep-equal to state.db (sameDbContent ignores only these two).
           state.db._syncedAt = Date.now();
           state.db._syncedPlain = merged._syncedPlain;
+          remoteApplied = true;
           lastAppliedSha = state.github.lastFetchedSha;
           github.applyDbConfig(state.db.appConfig?.github);
           github.saveLocalCache(state.db);
@@ -819,6 +821,7 @@ async function boot() {
         // marker instead; the successful push stamps the real value itself.
         merged._syncedAt = hasLocalChanges ? (state.db._syncedAt ?? localSyncedAt ?? null) : Date.now();
         setDb(merged);                              // triggers data-loaded → view refresh
+        remoteApplied = true;
         if (!hasLocalChanges) lastAppliedSha = state.github.lastFetchedSha;
         github.applyDbConfig(merged.appConfig?.github);
         github.saveLocalCache(merged);
@@ -840,6 +843,9 @@ async function boot() {
         schedulePrefetch();
       } catch (e) {
         console.warn('Background GitHub sync failed', e);
+        // A read that never reached state.db must not stay as the merge base:
+        // the next push would take everything new in it for a local delete.
+        if (!remoteApplied) state.github.remoteDb = null;
         state.github.lastSyncError = normalizeNetworkError(e.message);
         state.github.usingCache = true;
         if (e?.code === 'DB_ROLLBACK') {

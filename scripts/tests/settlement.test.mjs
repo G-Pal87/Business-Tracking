@@ -108,3 +108,35 @@ test('rent from move-in day: the period runs 17th → 16th', () => {
   const s = computeSettlement({ tenant: tenant(), termDate: '2026-10-01' });
   assert.deepEqual([s.period.from, s.period.to, s.period.chargedDays, s.refund], ['2026-09-17', '2026-10-16', 15, 500]);
 });
+
+test('an untagged payment that may be someone else\'s is never refunded', () => {
+  load();
+  data.upsert('payments', { id: 'oct', propertyId: 'p1', amount: 1100, currency: 'EUR', date: '2026-10-01', status: 'paid', type: 'rental', stream: 'long_term_rental' });
+  const s = computeSettlement({ tenant: tenant(), termDate: '2026-09-30' });
+  assert.deepEqual([s.aheadRows.length, s.toGiveBack, s.untagged.map(u => u.id)], [0, 1000, ['oct']]);
+});
+
+test('an untagged payment for the leaver\'s own month still counts, unless another lease covers it', () => {
+  load({ paidSep: false });
+  data.upsert('payments', { id: 'sep', propertyId: 'p1', amount: 1000, currency: 'EUR', date: '2026-09-01', status: 'paid', type: 'rental', stream: 'long_term_rental' });
+  assert.equal(computeSettlement({ tenant: tenant(), termDate: '2026-09-30' }).period.paid, 1000);
+  data.upsert('tenants', { id: 't2', propertyId: 'p1', name: 'Next', leaseStartDate: '2026-09-16', monthlyRent: 1100, currency: 'EUR', status: 'active' });
+  const s = computeSettlement({ tenant: tenant(), termDate: '2026-09-15' });
+  assert.deepEqual([s.period.paid, s.untagged.map(u => u.id)], [0, ['sep']]);
+});
+
+test('payments in another currency are converted to the lease currency', () => {
+  setDb({
+    settings: { fxRates: { yearRates: { 2026: 0.0025 } } },
+    properties: [{ id: 'p1', name: 'Flat', type: 'long_term', currency: 'HUF', owner: 'you' }],
+    tenants: [{ id: 't1', propertyId: 'p1', name: 'A', leaseStartDate: '2026-09-01', leaseEndDate: '2027-12-31', monthlyRent: 400000, currency: 'HUF', deposit: 0, status: 'active', paymentDayOfMonth: 1 }],
+    payments: [{ id: 'e', propertyId: 'p1', tenantId: 't1', amount: 1000, currency: 'EUR', date: '2026-09-01', status: 'paid', type: 'rental', stream: 'long_term_rental' }]
+  });
+  const s = computeSettlement({ tenant: tenant(), termDate: '2026-09-15', includeUnpaidRent: true, edits: {} });
+  assert.deepEqual([s.period.paid, s.period.due, s.refund], [400000, 200000, 200000]);
+  // a small exchange-rate gap on a full month is not suggested as owed
+  data.upsert('payments', { ...data.byId('payments', 'e'), amount: 995 });
+  const full = settle({ termDate: '2026-09-30' });
+  assert.equal(full.tenantOwes, 0);
+  assert.equal(sched('2026-09')[0].paid, true);
+});

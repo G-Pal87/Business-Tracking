@@ -881,6 +881,53 @@ export async function pushDb(message = 'Update data') {
   return pushQueue;
 }
 
+// The push-time version of what a successful startup pull does (see
+// mergeLocalPending): records changed here since the last sync are kept, every
+// other record takes GitHub's version. state.db is updated in place, so the
+// edits waiting to be pushed stay marked as unsaved.
+async function catchUpBeforePush(revTarget) {
+  let remote;
+  try {
+    remote = await fetchDb(); // also sets the merge base (state.github.remoteDb)
+  } catch (e) {
+    // A restore over a copy the rollback guard refuses: the restored records
+    // are all stamped now, so they win the push without catching up.
+    if (e?.code === 'DB_ROLLBACK' && _rollbackOverride === revTarget) return;
+    throw e;
+  }
+  const local  = state.db;
+  const merged = mergeLocalPending(remote, local);
+  if (!local._syncedAt) keepNeverSynced(merged, remote, local);
+  for (const [col, value] of Object.entries(merged)) {
+    if (col === '_hasLocalChanges' || col === '_rev') continue;
+    local[col] = value;
+    if (Array.isArray(value) && !col.startsWith('_')) state._ix?.set(col, new Map(value.map(x => [x.id, x])));
+  }
+  invalidateActiveCache();
+  saveLocalCache(local);
+  notify('data-loaded');
+}
+
+// Data that was never synced has no marker saying what was added here, so
+// nothing of it may be dropped: local-only records stay, and for the rest the
+// newer edit wins.
+function keepNeverSynced(merged, remote, local) {
+  for (const [col, value] of Object.entries(local)) {
+    if (col.startsWith('_')) continue;
+    if (!Array.isArray(value)) {
+      if ((local._mtimes?.[col] || 0) > (remote._mtimes?.[col] || 0)) merged[col] = value;
+      continue;
+    }
+    const byRecord = new Map((merged[col] || []).map(x => [x.id, x]));
+    for (const item of value) {
+      if (isTombstoned(merged._tombstones, col, item)) continue;
+      const other = byRecord.get(item.id);
+      if (!other || (item.updatedAt || 0) > (other.updatedAt || 0)) byRecord.set(item.id, item);
+    }
+    merged[col] = [...byRecord.values()];
+  }
+}
+
 async function doPushDb(message = 'Update data') {
   const { owner, repo, branch, dbPath, token } = state.github;
   if (!owner || !repo) throw new Error('GitHub not configured');
@@ -898,45 +945,11 @@ async function doPushDb(message = 'Update data') {
     throw err;
   }
 
-  // Without a remoteDb base, mergeDb() below can't tell a genuine concurrent
-  // edit from an unrelated one and falls back to plain last-writer-wins for
-  // this entire push. That normally only happens once per session (Phase 4
-  // in app.js sets remoteDb on the first successful pull) — but if that
-  // pull failed or was skipped, this push would otherwise go out with no
-  // conflict protection at all. One extra fetch here is worth the latency.
-  if (!state.github.remoteDb) {
-    try {
-      const freshBase = await fetchDb();
-      // mergeDb's delete-propagation compares this new base against state.db: any
-      // id present in base but absent from local is treated as a genuine local
-      // deletion and stripped from what gets pushed. Without this reconciliation,
-      // a record this session's state.db has simply never seen (e.g. added by
-      // another session/device moments ago) reads as "deleted by me" the instant
-      // this fallback hands mergeDb a base that already contains it — and the
-      // very next push silently erases someone else's just-saved data.
-      //
-      // Never adopt a tombstoned id, though — this loop bypasses mergeDb's own
-      // tombstone backstop entirely, so without this check a permanently-
-      // deleted record that this fresh GET happens to still show (a stale
-      // read, or simply the very first fetch of a session that never saw the
-      // delete) would get pushed straight into state.db and resurrected.
-      const tombstones = unionTombstones(freshBase._tombstones, state.db._tombstones);
-      for (const [col, items] of Object.entries(freshBase)) {
-        if (!Array.isArray(items) || !Array.isArray(state.db[col])) continue;
-        const localIds = new Set(state.db[col].map(x => x.id));
-        for (const item of items) {
-          if (!localIds.has(item.id) && !isTombstoned(tombstones, col, item)) {
-            state.db[col].push(item);
-            localIds.add(item.id);
-            // Keep the id index in sync — this path bypasses upsert/markDirty,
-            // so byId() would otherwise miss this record until a full reload.
-            state._ix?.get(col)?.set(item.id, item);
-          }
-        }
-      }
-      invalidateActiveCache();
-    } catch { /* best-effort — push still proceeds without a base */ }
-  }
+  // No base means this session has not yet read db.json (the startup pull
+  // failed or was skipped). Catch up with GitHub BEFORE pushing: otherwise
+  // every older record on this device looks like an edit made here and
+  // replaces the newer one. If the read fails, nothing is pushed.
+  if (!state.github.remoteDb) await catchUpBeforePush(revTargetOf(owner, repo, branch, dbPath));
 
   const apiBase  = `https://api.github.com/repos/${owner}/${repo}/contents/${encodePath(dbPath)}`;
   const ghHeaders = {
