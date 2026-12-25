@@ -273,3 +273,31 @@ jobs:
               }
             }
             core.info(`Done. Kept ${keep.size} backup(s): ${[...keep].sort().join(', ')}`);
+
+  # Second copies of uploaded documents, invoices and receipts (docs/file-backups.md).
+  files:
+    needs: backup
+    if: ${{ !cancelled() }}   # still copy files if the database backup failed
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            scripts
+            data/github-config.json
+          sparse-checkout-cone-mode: false
+
+      - name: Copy uploaded files
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          branch="${{ github.event.repository.default_branch }}"
+          if [ -f data/github-config.json ]; then
+            loc="$(python3 .github/scripts/data-location.py data/github-config.json --repo "$GITHUB_REPOSITORY" --strict)"
+            branch="$(printf '%s\n' "$loc" | sed -n 's/^branch=//p')"
+          fi
+          node scripts/file-backup.mjs "$branch"
