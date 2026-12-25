@@ -128,3 +128,30 @@ test('a connection check leaves the merge base alone, so others\' changes are no
   assert.equal(by.p2.amount, 55);
   assert.ok(by.p3);
 });
+
+// Settings → GitHub → "Save & Pull", e.g. after pasting a new token.
+const here = { owner: 'O', repo: 'r', branch: 'main', dbPath: 'data/db.json' };
+for (const hadBase of [true, false]) {
+  test(`Save & Pull on the same repository keeps unsaved edits (${hadBase ? 'after' : 'without'} a successful read)`, async () => {
+    await setRemote(base());
+    startFromCache({ ...base(), _syncedAt: T - 9 * H, _syncedPlain: { settings: base().settings } });
+    if (hadBase) await gh.checkRemote();
+    state.db.payments.push({ id: 'mine', amount: 1, createdAt: Date.now(), updatedAt: Date.now() });
+    state.dirty = true;
+    await setRemote(theirs());
+    assert.equal(await gh.pullKeepingLocal(here), true);
+    assert.ok(state.db.payments.some(p => p.id === 'mine'), 'unsaved edit still here');
+    await gh.pushDb('t');
+    const by = Object.fromEntries((await readRemote()).payments.map(p => [p.id, p]));
+    assert.ok(by.mine && by.p3);
+    assert.equal(by.p1.status, 'paid');
+  });
+}
+
+test('Save & Pull leaves the replace decision to the screen for another repository or never-synced data', async () => {
+  await setRemote(theirs());
+  startFromCache({ ...base(), _syncedAt: T - 9 * H });
+  assert.equal(await gh.pullKeepingLocal({ ...here, repo: 'other' }), false);
+  startFromCache(base());
+  assert.equal(await gh.pullKeepingLocal(here), false);
+});

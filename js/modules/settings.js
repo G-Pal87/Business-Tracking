@@ -1,7 +1,7 @@
 // Settings module: GitHub config, FX rates, services catalog, business info, team
 import { state, markDirty } from '../core/state.js';
 import { el, openModal, closeModal, confirmDialog, toast, select, input, formRow, textarea, button, attachSortFilter, fmtDate } from '../core/ui.js';
-import { ghFetch, saveConfig, clearConfig, fetchDb, checkRemote, saveLocalCache, listGithubFolder, fetchGithubFile, uploadGithubFile, uploadGithubFileEncrypted, fetchGithubFileEncrypted, deleteGithubFile, assertDataLocationPresent, adoptStoredToken, allowDbRollbackForRestore, nextDbRev, forgetDbRevision } from '../core/github.js';
+import { ghFetch, saveConfig, clearConfig, fetchDb, checkRemote, pullKeepingLocal, saveLocalCache, listGithubFolder, fetchGithubFile, uploadGithubFile, uploadGithubFileEncrypted, fetchGithubFileEncrypted, deleteGithubFile, assertDataLocationPresent, adoptStoredToken, allowDbRollbackForRestore, nextDbRev, forgetDbRevision } from '../core/github.js';
 import { canDecryptWith, setRotationPending, isRotationPending, hasPreviousKeys, supportsCompression } from '../core/crypto.js';
 import { generateDataKey, importDataKeyFromBase64, installDataKey, clearDataKey, isUnlocked, hasWrappedKeyConfigured, hasSessionWrapKey, unlockOnLogin, isEncryptedEnvelope, encryptJsonToEnvelope, decryptEnvelopeToJson, encryptFilename, decryptFilename, exportActiveDataKeyBase64, generateDebugKey, installDebugKey, exportActiveDebugKeyBase64, hasDebugKeyConfigured, isDebugKeyUnlocked, encryptJsonWithDebugKey } from '../core/crypto.js';
 import { verifyPassword } from '../core/auth.js';
@@ -489,12 +489,38 @@ function buildGithubCard() {
 
     if (!owner || !repo) { toast('Owner and repo are required', 'danger'); return; }
 
+    const previous = { owner: state.github.owner, repo: state.github.repo, branch: state.github.branch, dbPath: state.github.dbPath };
     try { await saveConfig({ owner, repo, branch, dbPath, token }); }
     catch (e) { toast(e.message, 'danger', 8000); return; } // invalid owner/repo/branch/path — nothing changed
 
     saveBtn.disabled = true;
     saveBtn.textContent = 'Saving\u2026';
     try {
+      if (await pullKeepingLocal(previous)) {
+        // Same data as before: keep this device's copy, the save merges both.
+        const location = { owner, repo, branch: state.github.branch || branch, path: state.github.dbPath || dbPath };
+        state.db.appConfig = { ...state.db.appConfig, github: location };
+        saveLocalCache(state.db);
+        markDirty();
+        pushBootstrapConfig(location).catch(() => {});
+        // A failed save reports itself and is retried; the edits stay here.
+        try {
+          await state.github.syncNow?.();
+          toast('Connected! Your changes were kept and combined with GitHub.', 'success');
+        } catch { /* see above */ }
+        setTimeout(() => navigate('settings'), 250);
+        return;
+      }
+      if (state.dirty && !(await confirmDialog(
+        'This device has changes that are not saved to GitHub. Loading the data from there replaces them, and they will be lost. Load it anyway?',
+        { danger: true, okLabel: 'Discard my changes and load' }
+      ))) {
+        if (previous.owner) await saveConfig({ ...previous, token });
+        toast('Nothing was loaded. Your changes are still on this device.', 'info', 5000);
+        return;
+      }
+      // A merge base from another location means nothing here.
+      state.github.remoteDb = null;
       const db = await fetchDb();
       // fetchDb follows a data move announced by the bootstrap config (a 404
       // on the branch typed here) — record where the data was actually read

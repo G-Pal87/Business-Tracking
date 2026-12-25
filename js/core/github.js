@@ -946,6 +946,22 @@ export function checkRemote() {
   return run;
 }
 
+// "Save & Pull" must not throw away edits still waiting to be saved. When the
+// repository and file are the ones this data was synced with, GitHub is read
+// the safe way (checkRemote) and the next push merges both sides: returns true.
+// Otherwise (another location, or data never synced, such as a new device's)
+// returns false and the screen decides whether to replace the local copy.
+// `previous` is the location configured before the button was pressed.
+export async function pullKeepingLocal(previous) {
+  const { owner, repo, branch, dbPath } = state.github;
+  const same = (a, b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
+  const sameLocation = !!previous.owner && same(previous.owner, owner) && same(previous.repo, repo) &&
+    (previous.branch || 'main') === (branch || 'main') && previous.dbPath === dbPath;
+  if (!sameLocation || !state.db._syncedAt) return false;
+  await checkRemote();
+  return true;
+}
+
 async function doPushDb(message = 'Update data') {
   const { owner, repo, branch, dbPath, token } = state.github;
   if (!owner || !repo) throw new Error('GitHub not configured');
