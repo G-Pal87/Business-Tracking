@@ -59,6 +59,14 @@ function countsAsEdit(target) {
   return target.matches('input, textarea, select, [contenteditable]');
 }
 
+// Pop-ups opened on top of the open one (confirmations, the invoice preview),
+// newest last. The window underneath, and whatever was typed in it, stays.
+const _layers = [];
+
+function closeLayers() {
+  while (_layers.length) _layers[_layers.length - 1].close();
+}
+
 // True while an open modal holds edits the user typed and hasn't saved.
 export function hasUnsavedModalEdits() {
   return !!_activeModal?.isDirty?.();
@@ -75,7 +83,10 @@ function ensureOverlay() {
   return modalOverlay;
 }
 
-export function openModal({ title, body, footer, large = false, onClose } = {}) {
+export function openModal({ title, body, footer, large = false, onClose, stacked = false } = {}) {
+  // With nothing open there is nothing to protect: an ordinary modal.
+  if (stacked && _activeModal) return openLayer({ title, body, footer, large, onClose });
+  closeLayers();
   const overlay = ensureOverlay();
   // A modal already open when a new one is requested (e.g. a rapid
   // double-click on a confirm-gated delete) gets force-closed first \u2014 firing
@@ -94,24 +105,7 @@ export function openModal({ title, body, footer, large = false, onClose } = {}) 
   // A modal that is still fading out must not clear this one 200 ms from now.
   flushPendingClose();
   overlay.innerHTML = '';
-  const modal = el('div', { class: 'modal' + (large ? ' lg' : '') });
-  const closeBtn = el('button', { class: 'modal-close', title: 'Close' }, '\u00d7');
-  const header = el('div', { class: 'modal-header' },
-    el('div', { class: 'modal-title' }, title || ''),
-    closeBtn
-  );
-  const bodyEl = el('div', { class: 'modal-body' });
-  if (typeof body === 'string') bodyEl.appendChild(document.createTextNode(body));
-  else if (body instanceof Node) bodyEl.appendChild(body);
-
-  modal.appendChild(header);
-  modal.appendChild(bodyEl);
-  if (footer) {
-    const footerEl = el('div', { class: 'modal-footer' });
-    if (Array.isArray(footer)) footer.forEach(b => footerEl.appendChild(b));
-    else if (footer instanceof Node) footerEl.appendChild(footer);
-    modal.appendChild(footerEl);
-  }
+  const { modal, header, closeBtn, bodyEl } = buildModal({ title, body, footer, large });
   overlay.appendChild(modal);
   // Skipped if the modal was closed (or replaced) before the next frame, so
   // an emptied overlay is never left open over the page.
@@ -146,11 +140,13 @@ export function openModal({ title, body, footer, large = false, onClose } = {}) 
   };
 
   function escHandler(e) {
-    if (e.key !== 'Escape') return;
+    // A pop-up on top handles Escape itself.
+    if (e.key !== 'Escape' || e.defaultPrevented || _layers.length) return;
     if (discardBar) hideDiscardBar(); else requestClose();
   }
   const close = () => {
     if (closed) return;
+    closeLayers();
     closed = true;
     document.removeEventListener('keydown', escHandler);
     if (_activeModal && _activeModal.escHandler === escHandler) _activeModal = null;
@@ -172,7 +168,68 @@ export function openModal({ title, body, footer, large = false, onClose } = {}) 
   return { modal, close, body: bodyEl };
 }
 
+function buildModal({ title, body, footer, large }) {
+  const modal = el('div', { class: 'modal' + (large ? ' lg' : '') });
+  const closeBtn = el('button', { class: 'modal-close', title: 'Close' }, '\u00d7');
+  const header = el('div', { class: 'modal-header' },
+    el('div', { class: 'modal-title' }, title || ''),
+    closeBtn
+  );
+  const bodyEl = el('div', { class: 'modal-body' });
+  if (typeof body === 'string') bodyEl.appendChild(document.createTextNode(body));
+  else if (body instanceof Node) bodyEl.appendChild(body);
+
+  modal.appendChild(header);
+  modal.appendChild(bodyEl);
+  if (footer) {
+    const footerEl = el('div', { class: 'modal-footer' });
+    if (Array.isArray(footer)) footer.forEach(b => footerEl.appendChild(b));
+    else if (footer instanceof Node) footerEl.appendChild(footer);
+    modal.appendChild(footerEl);
+  }
+  return { modal, header, closeBtn, bodyEl };
+}
+
+// A pop-up with its own backdrop above the open modal. Later in the document
+// than the main overlay, so the same z-index draws it on top.
+function openLayer({ title, body, footer, large, onClose }) {
+  const { modal, closeBtn, bodyEl } = buildModal({ title, body, footer, large });
+  const overlay = el('div', { class: 'modal-overlay modal-layer' }, modal);
+  const layer = {};
+  let closed = false;
+  layer.close = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', escHandler, true);
+    _layers.splice(_layers.indexOf(layer), 1);
+    overlay.remove();
+    // Later, as with the main modal: a button does close() and then reports
+    // its own answer, which onClose must not get in ahead of.
+    if (onClose) setTimeout(onClose, 0);
+  };
+  // Capture phase, and marked as handled, so one Escape closes one pop-up.
+  function escHandler(e) {
+    if (e.key !== 'Escape' || _layers[_layers.length - 1] !== layer) return;
+    e.preventDefault();
+    layer.close();
+  }
+  closeBtn.onclick = layer.close;
+  let downOnBackdrop = false;
+  overlay.onmousedown = e => { downOnBackdrop = e.target === overlay; };
+  overlay.onclick = e => {
+    const fromBackdrop = downOnBackdrop && e.target === overlay;
+    downOnBackdrop = false;
+    if (fromBackdrop) layer.close();
+  };
+  document.addEventListener('keydown', escHandler, true);
+  _layers.push(layer);
+  document.body.appendChild(overlay);
+  requestAnimationFrame(() => { if (!closed) overlay.classList.add('open'); });
+  return { modal, close: layer.close, body: bodyEl };
+}
+
 export function closeModal() {
+  closeLayers();
   const o = document.getElementById('modal-overlay');
   // Drop the tracked Escape-key listener so it doesn't leak (and so the next
   // openModal() call doesn't try to force-close a modal that was already
@@ -716,6 +773,7 @@ export function confirmDialog(message, { title = 'Confirm', okLabel = 'OK', dang
       title,
       body: el('div', { style: 'white-space:pre-line' }, message),
       footer: [cancelBtn, okBtn],
+      stacked: true,
       onClose: () => settle(false)
     });
     okBtn.onclick = () => { close(); settle(true); };

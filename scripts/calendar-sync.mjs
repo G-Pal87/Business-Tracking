@@ -140,7 +140,9 @@ export async function main() {
           error: `Airbnb returned HTTP ${res.status}${said ? ` ("${said}")` : ''} — link: ${linkShape(s.url)}. Copy a fresh link from Airbnb → the listing → Availability → Export calendar.` };
       }
     } catch (e) {
-      publicError = `could not reach Airbnb (${e.name === 'TimeoutError' ? 'timed out' : e.message})`;
+      // Never e.message: for a mistyped link it quotes the whole address,
+      // secret included, and this log is public.
+      publicError = `could not reach Airbnb (${e.name === 'TimeoutError' ? 'timed out' : e.message === 'fetch failed' ? 'fetch failed' : 'the stored link could not be used'})`;
       entry = { blocks: before?.blocks || [], fetchedAt: before?.fetchedAt || null, attemptAt: nowIso, error: publicError };
     }
     if (entry.error) { failures++; if (!before?.error) newlyFailed.add(s.propertyId); }

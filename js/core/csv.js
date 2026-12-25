@@ -125,6 +125,7 @@ export function parseAmountSigned(str) {
 // $, Ft, HUF, EUR, USD, GBP, before or after the number — in US or EU
 // formatting; when there are none, falls back to bare numbers with two
 // decimals ("1,234.56", "1.234,56", "400.00"), ignoring values under 1.
+const SYMBOL   = '[€£$]';
 const CUR_PRE  = String.raw`(?:[€£$]|\b(?:Ft|HUF|EUR|USD|GBP)\b\.?)`;
 const CUR_POST = String.raw`(?:[€£$]|(?:Ft|HUF|EUR|USD|GBP)\b\.?)`;
 const NUM      = String.raw`\d{1,3}(?:[.,  ]\d{3})+(?:[.,]\d{1,2})?(?!\d)|\d+(?:[.,]\d{1,2})?(?!\d)`;
@@ -136,12 +137,16 @@ const RE_CURRENCY = new RegExp(
   String.raw`(?<![\d.,])(${NUM})\s*${CUR_POST}`,
   'g'
 );
+// On a line that doesn't end in a currency, "€"/"$"/"£" in front of a figure
+// belongs to that figure: "10.00 €100.00" is a quantity and a price, not €10.
+const RE_CURRENCY_PRE = new RegExp(RE_CURRENCY.source.replace(`\\s*${CUR_POST}`, `\\s*(?!${SYMBOL}\\s*-?\\s*\\d)${CUR_POST}`), 'g');
+const RE_ENDS_IN_CURRENCY = /(?:[€£$]|\b(?:Ft|HUF|EUR|USD|GBP)\b\.?)\s*$/;
 const RE_BARE = /(?<![.,\d])(\d{1,3}(?:,\d{3})+\.\d{2}|\d{1,3}(?:\.\d{3})+,\d{2}|\d+[.,]\d{2})(?![\d.,]*\d)/g;
 
 export function findAmountsInText(line) {
   const out = [];
   const s = String(line || '');
-  for (const m of s.matchAll(RE_CURRENCY)) {
+  for (const m of s.matchAll(RE_ENDS_IN_CURRENCY.test(s) ? RE_CURRENCY : RE_CURRENCY_PRE)) {
     const num = m[1] || m[2] || m[3] || m[4];
     const value = Math.abs(parseAmountSigned(num));
     out.push({ index: m.index, length: m[0].length, value });

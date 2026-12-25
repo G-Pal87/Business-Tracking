@@ -91,7 +91,7 @@ function getData(start, end) {
     p.status === 'paid' && inRange(p.date) && mStream(p) && mOwner(p) && mProperty(p) && isCoRec(p)
   ).map(shareRow); // shared records at the selected owner's share
   const invoices = listActive('invoices').filter(i => i.status === 'paid').map(cashDated).filter(i =>
-    inRange(i.issueDate || i.date) && mStream(i) && mInvOwner(i) && mClient(i) && isCoRec(i)
+    inRange(i.issueDate || i.date) && mStream(i) && mInvOwner(i) && mClient(i) && mProperty(i) && isCoRec(i)
   ).map(shareInv);
 
   const allExp    = listActive('expenses');
@@ -649,7 +649,7 @@ function buildCashSeasonalityHeatmap() {
 
   // For the heatmap we pull ALL data (no date filter) so all years are visible
   const allPays = listActivePayments().filter(p => p.status === 'paid' && mStream(p) && mOwner(p) && mProperty(p) && isCoRec(p)).map(shareRow);
-  const allInvs = listActive('invoices').filter(i => i.status === 'paid' && mStream(i) && mInvOwner(i) && mClient(i) && isCoRec(i)).map(cashDated).map(shareInv);
+  const allInvs = listActive('invoices').filter(i => i.status === 'paid' && mStream(i) && mInvOwner(i) && mClient(i) && mProperty(i) && isCoRec(i)).map(cashDated).map(shareInv);
   const allOpEx = listActive('expenses').filter(e => !isCapEx(e) && mExpStream(e) && mOwner(e) && mProperty(e) && isCoRec(e)).map(shareRow);
   const allCapEx = listActive('expenses').filter(e => isCapEx(e) && mExpStream(e) && mOwner(e) && mProperty(e) && isCoRec(e)).map(shareRow);
 
@@ -1426,9 +1426,9 @@ function buildView() {
 
   // Invoice Collection Lag: (Outstanding service invoices ÷ Total service invoiced) × 30 (DSO proxy)
   {
-    const { mStream: mStreamCCC, mInvOwner: mOwnerCCC, mClient: mClientCCC, shareInv: shareCCC } = makeMatchers(gF);
+    const { mStream: mStreamCCC, mInvOwner: mOwnerCCC, mClient: mClientCCC, mProperty: mPropertyCCC, shareInv: shareCCC } = makeMatchers(gF);
     const inRange = d => !!d && d >= start && d <= end;
-    const allInvoices = listActive('invoices').filter(i => inRange(i.issueDate || i.date) && mStreamCCC(i) && mOwnerCCC(i) && mClientCCC(i)).map(shareCCC);
+    const allInvoices = listActive('invoices').filter(i => inRange(i.issueDate || i.date) && mStreamCCC(i) && mOwnerCCC(i) && mClientCCC(i) && mPropertyCCC(i)).map(shareCCC);
     const svcInvoiced = allInvoices.reduce((s, i) => s + toEUR(i.total, i.currency, i.issueDate), 0);
     const isOutstanding = i => !['paid', 'cancelled', 'void', 'draft'].includes(i.status);
     const outstandingSvc = allInvoices.filter(isOutstanding)
@@ -1604,10 +1604,10 @@ function buildView() {
   // Working Capital
   {
     const inRangeWC = d => !!d && d >= start && d <= end;
-    const { mStream: mStreamWC, mInvOwner: mOwnerWC, mClient: mClientWC, shareInv: shareWC } = makeMatchers(gF);
+    const { mStream: mStreamWC, mInvOwner: mOwnerWC, mClient: mClientWC, mProperty: mPropertyWC, shareInv: shareWC } = makeMatchers(gF);
     const outstandingInvoices = listActive('invoices').filter(i =>
       ['sent', 'overdue'].includes(i.status) && inRangeWC(i.issueDate || i.date) &&
-      mStreamWC(i) && mOwnerWC(i) && mClientWC(i)
+      mStreamWC(i) && mOwnerWC(i) && mClientWC(i) && mPropertyWC(i)
     ).map(shareWC);
     const receivables    = outstandingInvoices.reduce((s, i) => s + toEUR(i.total, i.currency, i.issueDate), 0);
     const payables       = 0; // AP tracking not enabled

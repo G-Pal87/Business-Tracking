@@ -208,9 +208,9 @@ function getLtRentPendingItems(range) {
 function getServicesPendingItems(range, mStream, mOwner, mClient) {
   const inRange = d => d && d >= range.start && d <= range.end;
   const today = todayYmd();
-  const { wInvOwner } = makeMatchers(gF);
+  const { wInvOwner, mProperty } = makeMatchers(gF);
   return listActive('invoices')
-    .filter(i => ['sent', 'overdue'].includes(i.status) && inRange(i.issueDate) && mStream(i) && mOwner(i) && mClient(i))
+    .filter(i => ['sent', 'overdue'].includes(i.status) && inRange(i.issueDate) && mStream(i) && mOwner(i) && mClient(i) && mProperty(i))
     .map(i => {
       const dueDate = i.dueDate || i.issueDate;
       return {
@@ -246,6 +246,7 @@ function getServicesProjectedItems(range) {
 
   const items = [];
   listActive('forecasts').filter(fc => fc.type === 'service').forEach(fc => {
+    if (gF.propertyIds.size > 0) return;
     if (gF.streams.size > 0 && !gF.streams.has(fc.entityId)) return;
     Object.entries(fc.months || {}).forEach(([mk, md]) => {
       if (mk < startMk || mk > endMk) return;
@@ -373,9 +374,10 @@ function buildFcMaps(startY, endY, propFcRevenue = makePropFcRevenue()) {
     });
 
     // Service forecasts (customer_success, marketing_services) — unaffected
-    // by the property scope/owner filters. Added only to the combined maps —
+    // by the scope/owner filters; left out when properties are selected. Added only to the combined maps —
     // fcMonthlyPropRev/fcMonthlyPropExp stay property-only by construction.
     allFcs.filter(fc => fc.year === y && fc.type === 'service').forEach(fc => {
+      if (gF.propertyIds.size > 0) return;
       if (gF.streams.size > 0 && !gF.streams.has(fc.entityId)) return;
       Object.entries(fc.months || {}).forEach(([mk, md]) => {
         const entries = Array.isArray(md.entries) ? md.entries : [];
@@ -404,7 +406,7 @@ function calculateDashboardData(range) {
     p.status === 'paid' && inRange(p.date) && mStream(p) && mOwner(p) && mProperty(p) && isCoRec(p)
   ).map(shareRow);
   const actInvoices = listActive('invoices').filter(i =>
-    i.status === 'paid' && inRange(i.issueDate) && mStream(i) && mInvOwner(i) && mClient(i)
+    i.status === 'paid' && inRange(i.issueDate) && mStream(i) && mInvOwner(i) && mClient(i) && mProperty(i)
   ).map(shareInv);
   const allExpenses = listActive('expenses').filter(e => inRange(e.date) && mOwner(e) && mProperty(e) && isCoRec(e)).map(shareRow);
   const actOpExpenses  = allExpenses.filter(e => !isCapEx(e) && mStream(e));
@@ -694,6 +696,7 @@ function computeStreamBreakdown(actPayments, actInvoices, months, propFcRevenue 
 
   // Service-type forecasts (customer_success, marketing_services).
   listActive('forecasts').filter(fc => fc.type === 'service').forEach(fc => {
+    if (gF.propertyIds.size > 0) return;
     if (gF.streams.size > 0 && !gF.streams.has(fc.entityId)) return;
     months.forEach(m => {
       const mk = m.key;

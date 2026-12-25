@@ -10,9 +10,9 @@ const generateInvoicePDF  = (...a) => _pdfMod().then(m => m.generateInvoicePDF(.
 import { navigate } from '../core/router.js';
 import { uploadGithubFile, uploadGithubFileEncrypted, uploadGithubBytesEncrypted, fetchGithubFile, fetchGithubFileEncrypted, deleteGithubFile } from '../core/github.js';
 import { encryptFilename, decryptFilename, isUnlocked } from '../core/crypto.js';
-import { toLocalYmd } from '../core/dates.js';
 import { loadLib } from '../core/libs.js';
 import { downloadCsv, findAmountsInText } from '../core/csv.js';
+import { invoiceDateFrom, summaryLineKind, importedTax, nextSequence } from '../core/invoice-import.js';
 
 // Returns the display status for an invoice. Sent invoices past their due date
 // are shown as overdue without changing the stored value.
@@ -655,15 +655,9 @@ function nextInvoiceSequence(year, excludeId) {
   // Scans ALL invoices for the year, including soft-deleted ones — otherwise
   // deleting the highest-numbered invoice of a year would let its number be
   // reissued (a duplicate legal invoice number).
-  let max = 0;
-  for (const inv of (state.db.invoices || [])) {
-    if (inv.id === excludeId) continue;
-    if ((inv.issueDate || '').startsWith(year) && inv.number) {
-      const n = parseInt(inv.number.split('_')[0], 10);
-      if (!isNaN(n) && n > max) max = n;
-    }
-  }
-  return max + 1;
+  return nextSequence((state.db.invoices || [])
+    .filter(inv => inv.id !== excludeId && (inv.issueDate || '').startsWith(year) && inv.number)
+    .map(inv => inv.number), year);
 }
 
 // Whether an invoice number is already used. Purely numeric numbers are
@@ -1305,8 +1299,9 @@ function previewInvoice(inv, clientId) {
   const pdfBtn = button('Download PDF', { variant: 'primary', onClick: () => {
     if (inv.source === 'pdf_import' && (inv.pdfPath || inv.pdfData)) downloadOriginalPDF(inv); else downloadInvoicePDF(inv);
   }});
-  const closeBtn = button('Close', { onClick: closeModal });
-  openModal({ title: `Invoice ${inv.number || 'Preview'}`, body, footer: [closeBtn, pdfBtn], large: true });
+  // Stacked: previewing from the invoice builder must not throw the invoice away.
+  const closeBtn = button('Close', { onClick: () => previewModal.close() });
+  const previewModal = openModal({ title: `Invoice ${inv.number || 'Preview'}`, body, footer: [closeBtn, pdfBtn], large: true, stacked: true });
 }
 
 function escape(s) {
@@ -1482,7 +1477,7 @@ function openPDFImport() {
 
     // Auto-parse succeeded — show preview table
     const info = el('div', { style: 'font-size:12px;color:var(--text-muted);margin-bottom:8px' },
-      `Date: ${parsed.invoiceDate || '—'}  ·  #: ${parsed.invoiceNumber || '—'}  ·  Client: ${parsed.clientName || '—'}  ·  ${parsed.lineItems.length} item(s)`
+      `Date: ${parsed.invoiceDate || '—'}  ·  #: ${parsed.invoiceNumber || '—'}  ·  Client: ${parsed.clientName || '—'}  ·  ${parsed.lineItems.length} item(s)${parsed.tax ? `  ·  VAT: ${parsed.tax.toFixed(2)} (added to the total)` : ''}`
     );
     const tw = el('div', { class: 'table-wrap' });
     const t = el('table', { class: 'table' });
@@ -1512,7 +1507,9 @@ function openPDFImport() {
     const dueDate    = dueDateI.value || addDays(issueDate, 30);
     const invoiceNum = numI.value.trim();
     // Rounded to cents — summing float line totals can leave e.g. 1234.5000000001.
-    const total = Math.round(items.reduce((s, l) => s + (Number(l.total) || 0), 0) * 100) / 100;
+    const subtotal = Math.round(items.reduce((s, l) => s + (Number(l.total) || 0), 0) * 100) / 100;
+    const tax = parsed?.lineItems?.length > 0 ? parsed.tax || 0 : 0; // manual entry: none
+    const total = Math.round((subtotal + tax) * 100) / 100;
     const year = issueDate.slice(0, 4);
     // Duplicate = same client + date + total among live (non-deleted) imports;
     // previously any client's (or a binned) invoice with the same date/total blocked it.
@@ -1543,7 +1540,7 @@ function openPDFImport() {
       currency: currencyS.value || 'EUR',
       status: statusS.value,
       lineItems: items.map(li => ({ id: newId('li'), description: li.description, quantity: li.quantity, unit: 'day', rate: li.rate, total: li.total })),
-      subtotal: total, taxRate: 0, tax: 0, total,
+      subtotal, taxRate: tax ? Math.round(tax / subtotal * 10000) / 100 : 0, tax, total,
       notes: 'Imported from PDF',
       source: 'pdf_import'
     };
@@ -1632,17 +1629,22 @@ async function extractPDFLinesOCR(pdf, onStatus) {
   return allLines;
 }
 
+// For checks in the browser console and tests.
+export const _invoiceInternals = { parse: lines => parsePDFInvoice(lines) };
+
 function parsePDFInvoice(lines, fallbackStream = 'customer_success') {
   const SKIP = /^(description|days|rate|amount|subtotal|vat|total|reg\s*no|vat\s*no|address|make\s*all|beneficiary|iban|bic|swift|bank|account|sort\s*code)/i;
   let invoiceDate = '', invoiceNumber = '', clientName = '';
   let inTo = false;
+  let taxAmount = 0;
+  const totals = [];
   const lineItems = [];
 
   for (const line of lines) {
     // Invoice date
-    if (!invoiceDate) {
+    if (!invoiceDate && !/\bdue\b/i.test(line)) {
       const dm = line.match(/(?:date|issued?)\s*[:\s]+(.+)/i);
-      if (dm) { const d = new Date(dm[1].trim()); if (!isNaN(d)) invoiceDate = toLocalYmd(d); } // local calendar day, not UTC (was a day early in UTC+ zones)
+      if (dm) invoiceDate = invoiceDateFrom(dm[1]);
     }
     // Invoice number
     if (!invoiceNumber) {
@@ -1652,8 +1654,6 @@ function parsePDFInvoice(lines, fallbackStream = 'customer_success') {
     // Client name (first non-empty line after "TO:" or "BILL TO:")
     if (/^(?:bill\s+)?to:\s*$/i.test(line.trim())) { inTo = true; continue; }
     if (inTo && !clientName && line.trim()) { clientName = line.trim(); inTo = false; }
-
-    if (SKIP.test(line.trim())) continue;
 
     // Amounts tied to a currency (€ £ $ Ft HUF EUR…, before or after the
     // number, US "1,234.56" or EU "1.234,56" / "150.000 Ft") first, then bare
@@ -1673,12 +1673,18 @@ function parsePDFInvoice(lines, fallbackStream = 'customer_success') {
     const qtyMatch = desc.match(/\b(\d{1,3}[.,]\d{2})\b/);
     const quantity = qtyMatch ? parseFloat(qtyMatch[1].replace(',', '.')) : 1;
     desc = desc.replace(/\b\d{1,3}[.,]\d{2}\b/g, '').replace(/\s+/g, ' ').trim();
+    // Summary lines are not things sold; the tax and totals are kept apart.
+    const kind = summaryLineKind(desc);
+    if (kind === 'tax') { taxAmount = total; continue; }
+    if (kind === 'total') { totals.push(total); continue; }
+    if (SKIP.test(line.trim())) continue;
     if (!desc || desc.length < 3) continue;
 
     lineItems.push({ description: desc, quantity, rate: isNaN(rate) ? total : rate, total });
   }
 
-  return { invoiceDate, invoiceNumber, clientName, lineItems };
+  const subtotal = lineItems.reduce((s, l) => s + l.total, 0);
+  return { invoiceDate, invoiceNumber, clientName, lineItems, tax: importedTax(subtotal, taxAmount, totals) };
 }
 
 // ===== PDF viewer / download helpers =====

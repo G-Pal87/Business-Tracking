@@ -6,6 +6,7 @@ import { upsert, softDelete, listActive, listActivePayments, byId, newId, format
 import { CURRENCIES, PAYMENT_STATUSES, STREAMS, AIRBNB_GUEST_FEE_PCT, AIRBNB_TAX_PCT, EXPENSE_CATEGORIES } from '../core/config.js';
 import { bookingFeeModel } from '../core/airbnb-fees.js';
 import { isLaterInstalment, isInstalmentKey, baseKey, rowKind, recordKind, samePayout, matchCompletedRows, keyPendingRows, samePayoutSlot } from '../core/airbnb-instalments.js';
+import { findListingProperty } from '../core/listing-match.js';
 import { mkTh, mkExplainButton } from './analytics-helpers.js';
 import { navigate } from '../core/router.js';
 import { todayYmd, localYmd, diffDaysYmd } from '../core/dates.js';
@@ -1771,20 +1772,7 @@ function openCSVImport() {
   if (props.length === 0) { toast('Add properties first', 'warning'); return; }
 
   const stProps = props.filter(p => p.type === 'short_term');
-  const normName = s => (s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-  const findProp = listing => {
-    const n = normName(listing);
-    if (!n) return null;
-    // Airbnb's own "Listing" title in a CSV export is often nothing like the
-    // short internal name a host tracks a property under (e.g. "Rooftop
-    // Tenerife" vs. "Colorful 2-Bedroom House|Walk to Beach&ViewTerrace") —
-    // an explicit, exact-match alias set on the property beats guessing by
-    // name overlap, and prevents a false non-match from ever occurring once set.
-    return stProps.find(p => p.airbnbListingName && normName(p.airbnbListingName) === n)
-      || stProps.find(p => normName(p.name) === n)
-      || stProps.find(p => n.includes(normName(p.name)) || normName(p.name).includes(n))
-      || null;
-  };
+  const findProp = listing => findListingProperty(stProps, listing);
 
   const body = el('div', {});
 

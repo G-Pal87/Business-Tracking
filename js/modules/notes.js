@@ -345,6 +345,7 @@ export function openNoteEditor(noteOrDefaults = {}, { onClose } = {}) {
     clearTimeout(timer); timer = null;
     softDelete(NOTE_COLLECTION, n.id);
     stored = false; n.title = ''; n.body = ''; n.links = []; n.expense = null;   // nothing left to save on close
+    close();
     toast('Note moved to Trash', 'success');
   };
   const closeBtn = button('Close');

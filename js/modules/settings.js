@@ -1580,7 +1580,8 @@ function buildCurrencyCard() {
         const rateI = input({ type: 'number', value: yearRates[yr], step: 0.000001, min: 0, style: 'width:140px' });
         const saveBtn = button('Save', { variant: 'sm primary', onClick: () => {
           const r = Number(rateI.value);
-          if (!r || r <= 0) { toast('Enter a valid rate', 'danger'); return; }
+          const problem = hufRateProblem(r);
+          if (problem) { toast(problem, 'danger', 6000); return; }
           state.db.settings.fxRates.yearRates[yr] = r;
           markDirty();
           toast(`${yr} rate saved`, 'success');
@@ -1611,6 +1612,14 @@ function buildCurrencyCard() {
   return card;
 }
 
+// The box takes "1 HUF = EUR", a small number. Typing it the other way round
+// (400 instead of 0.0025) would inflate every forint amount in the app.
+function hufRateProblem(r) {
+  if (!r || r <= 0) return 'Enter a valid rate';
+  if (r >= 0.1) return `That looks upside down: the box is the value of 1 HUF in euros, e.g. 0.0025${r >= 1 ? ` (${r} HUF per euro would be ${Number((1 / r).toFixed(6))})` : ''}.`;
+  return null;
+}
+
 // Opens the "Add Annual Rate" modal, optionally prefilled with a specific
 // year (e.g. a HUF record whose year has no rate configured yet). Resolves
 // once the modal closes however it closes — added, cancelled, or dismissed —
@@ -1630,7 +1639,8 @@ export function openAddYearForm(prefillYear) {
       const yr = String(Number(yearI.value) | 0);
       const r = Number(rateI.value);
       if (!yr || Number(yr) < 2000) { toast('Enter a valid year', 'danger'); return; }
-      if (!r || r <= 0) { toast('Enter a valid rate', 'danger'); return; }
+      const problem = hufRateProblem(r);
+      if (problem) { toast(problem, 'danger', 6000); return; }
       if (!state.db.settings.fxRates) state.db.settings.fxRates = { yearRates: {} };
       if (!state.db.settings.fxRates.yearRates) state.db.settings.fxRates.yearRates = {};
       state.db.settings.fxRates.yearRates[yr] = r;
