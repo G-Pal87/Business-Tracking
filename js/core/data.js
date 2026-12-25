@@ -1984,6 +1984,8 @@ function _restoreWarn(message) {
 function _relink(collection, item) {
   if (collection === 'payments') _relinkPayment(item);
   else if (collection === 'expenses') _relinkExpense(item);
+  // A restored lease makes its property rented again, as deleting it freed it.
+  else if (collection === 'tenants') syncPropertyStatus(item.propertyId);
 }
 
 function _relinkPayment(p) {

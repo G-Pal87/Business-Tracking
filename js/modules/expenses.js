@@ -157,7 +157,7 @@ function build() {
     const count = selected.size;
     if (!count) return;
     const linked = [...selected].map(id => expenseDeleteWarning(byId('expenses', id))).filter(Boolean);
-    const ok = await confirmDialog(`Delete ${count} expense(s)? This cannot be undone.` +
+    const ok = await confirmDialog(`Delete ${count} expense(s)? You can restore them from Settings → Trash.` +
       (linked.length ? `\n\n⚠ ${linked.length} of them ${linked.length === 1 ? 'is' : 'are'} linked:\n\n${linked.join('\n\n')}` : ''),
       { danger: true, okLabel: `Delete ${count}` });
     if (!ok) return;

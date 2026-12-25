@@ -154,7 +154,7 @@ function buildPeopleCard() {
           acts.appendChild(delBtn);
         } else {
           acts.appendChild(button('Del', { variant: 'sm ghost', onClick: async () => {
-            const ok = await confirmDialog(`Remove ${p.name}? This cannot be undone.`, { danger: true, okLabel: 'Remove' });
+            const ok = await confirmDialog(`Remove ${p.name}? You can restore it from Settings → Trash.`, { danger: true, okLabel: 'Remove' });
             if (ok) { softDelete('people', p.id); toast('Removed', 'success'); renderBody(); }
           }}));
         }

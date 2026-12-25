@@ -54,3 +54,50 @@ export function nextSequence(numbers, year) {
   }
   return max + 1;
 }
+
+// Date and number where the label and the value are not side by side, as on the
+// app's own PDFs ("Issued" with the date underneath, "No. 2026-007").
+const ANY_DATE = /[A-Za-z]{3,9}\.? \d{1,2}, \d{4}|\d{1,2} [A-Za-z]{3,9} \d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}[/.]\d{1,2}[/.]\d{2,4}/;
+
+export function headerFromLines(lines) {
+  let date = '', number = '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = String(lines[i]).trim();
+    const next = String(lines[i + 1] ?? '').trim();
+    if (!date) {
+      // Spaced-out headings ("I S S U E D  D U E") are compared without spaces.
+      if (/\b(?:issued|invoice date)\s*:?$/i.test(line) || /issueddue$/i.test(line.replace(/\s+/g, ''))) {
+        const m = ANY_DATE.exec(next);
+        if (m) date = invoiceDateFrom(m[0]);
+      } else {
+        const m = /\b(?:issued|invoice date)\s*:?\s+(.*)/i.exec(line);
+        const d = m && ANY_DATE.exec(m[1]);
+        if (d) date = invoiceDateFrom(d[0]);
+      }
+    }
+    if (!number) {
+      const direct = /^(?:#|no\.)\s*(\S*\d\S*)$/i.exec(line);
+      if (direct) number = direct[1];
+      else if (/\binvoice (?:no\.?|number)\s*:?$/i.test(line)) {
+        const last = next.split(/\s+/).pop();
+        if (/\d/.test(last)) number = last;
+      }
+    }
+  }
+  return { date, number };
+}
+
+// "Consulting 4 project" → the quantity and unit printed after the description.
+const QTY_UNIT = /\s+(\d{1,4}(?:[.,]\d{1,2})?)\s*(day|hour|month|project|expense|night)(?:\(s\)|s)?$/i;
+
+export function splitQuantity(desc) {
+  const text = String(desc ?? '').trim();
+  const m = QTY_UNIT.exec(text);
+  if (!m) return null;
+  const unit = m[2].toLowerCase();
+  return {
+    description: text.slice(0, m.index).trim(),
+    quantity: parseFloat(m[1].replace(',', '.')),
+    unit: unit === 'night' ? 'day' : unit
+  };
+}

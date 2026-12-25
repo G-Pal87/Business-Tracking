@@ -785,14 +785,14 @@ export function confirmDialog(message, { title = 'Confirm', okLabel = 'OK', dang
 // second asks for explicit final confirmation. Returns true only if both are accepted.
 // Pass `label` as a short description of what's being deleted (e.g. "INV-001" or "3 invoices").
 export async function confirmDeleteTwice(label) {
-  const first = await confirmDialog(`Delete ${label}? This cannot be undone.`, { danger: true, okLabel: 'Delete' });
+  const first = await confirmDialog(`Delete ${label}? You can undo this from Settings → Trash.`, { danger: true, okLabel: 'Delete' });
   if (!first) return false;
   // Wait for the first modal's close animation to fully complete (openModal clears
   // overlay.innerHTML after 200ms) before opening the second dialog, otherwise that
   // delayed cleanup fires mid-second-dialog and auto-dismisses it.
   await new Promise(r => setTimeout(r, 250));
-  return confirmDialog(`Permanently delete ${label}? This is your final confirmation — the record will be gone.`, {
-    title: 'Final confirmation', danger: true, okLabel: 'Yes, delete permanently'
+  return confirmDialog(`Please confirm again: delete ${label}?`, {
+    title: 'Final confirmation', danger: true, okLabel: 'Yes, delete'
   });
 }
 

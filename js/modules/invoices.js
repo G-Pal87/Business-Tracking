@@ -12,7 +12,7 @@ import { uploadGithubFile, uploadGithubFileEncrypted, uploadGithubBytesEncrypted
 import { encryptFilename, decryptFilename, isUnlocked } from '../core/crypto.js';
 import { loadLib } from '../core/libs.js';
 import { downloadCsv, findAmountsInText } from '../core/csv.js';
-import { invoiceDateFrom, summaryLineKind, importedTax, nextSequence } from '../core/invoice-import.js';
+import { invoiceDateFrom, summaryLineKind, importedTax, nextSequence, headerFromLines, splitQuantity } from '../core/invoice-import.js';
 
 // Returns the display status for an invoice. Sent invoices past their due date
 // are shown as overdue without changing the stored value.
@@ -1539,7 +1539,7 @@ function openPDFImport() {
       stream: streamS.value,
       currency: currencyS.value || 'EUR',
       status: statusS.value,
-      lineItems: items.map(li => ({ id: newId('li'), description: li.description, quantity: li.quantity, unit: 'day', rate: li.rate, total: li.total })),
+      lineItems: items.map(li => ({ id: newId('li'), description: li.description, quantity: li.quantity, unit: li.unit || 'day', rate: li.rate, total: li.total })),
       subtotal, taxRate: tax ? Math.round(tax / subtotal * 10000) / 100 : 0, tax, total,
       notes: 'Imported from PDF',
       source: 'pdf_import'
@@ -1630,7 +1630,7 @@ async function extractPDFLinesOCR(pdf, onStatus) {
 }
 
 // For checks in the browser console and tests.
-export const _invoiceInternals = { parse: lines => parsePDFInvoice(lines) };
+export const _invoiceInternals = { parse: lines => parsePDFInvoice(lines), extract: buf => extractPDFLines(buf) };
 
 function parsePDFInvoice(lines, fallbackStream = 'customer_success') {
   const SKIP = /^(description|days|rate|amount|subtotal|vat|total|reg\s*no|vat\s*no|address|make\s*all|beneficiary|iban|bic|swift|bank|account|sort\s*code)/i;
@@ -1670,9 +1670,15 @@ function parsePDFInvoice(lines, fallbackStream = 'customer_success') {
     for (const m of [...amts].sort((a, b) => b.index - a.index)) {
       desc = desc.slice(0, m.index) + desc.slice(m.index + m.length);
     }
-    const qtyMatch = desc.match(/\b(\d{1,3}[.,]\d{2})\b/);
-    const quantity = qtyMatch ? parseFloat(qtyMatch[1].replace(',', '.')) : 1;
-    desc = desc.replace(/\b\d{1,3}[.,]\d{2}\b/g, '').replace(/\s+/g, ' ').trim();
+    const withUnit = splitQuantity(desc.replace(/\s+/g, ' '));
+    let quantity = withUnit?.quantity, unit = withUnit?.unit;
+    if (withUnit) {
+      desc = withUnit.description;
+    } else {
+      const qtyMatch = desc.match(/\b(\d{1,3}[.,]\d{2})\b/);
+      quantity = qtyMatch ? parseFloat(qtyMatch[1].replace(',', '.')) : 1;
+      desc = desc.replace(/\b\d{1,3}[.,]\d{2}\b/g, '').replace(/\s+/g, ' ').trim();
+    }
     // Summary lines are not things sold; the tax and totals are kept apart.
     const kind = summaryLineKind(desc);
     if (kind === 'tax') { taxAmount = total; continue; }
@@ -1680,10 +1686,13 @@ function parsePDFInvoice(lines, fallbackStream = 'customer_success') {
     if (SKIP.test(line.trim())) continue;
     if (!desc || desc.length < 3) continue;
 
-    lineItems.push({ description: desc, quantity, rate: isNaN(rate) ? total : rate, total });
+    lineItems.push({ description: desc, quantity, unit, rate: isNaN(rate) ? total : rate, total });
   }
 
   const subtotal = lineItems.reduce((s, l) => s + l.total, 0);
+  const header = headerFromLines(lines);
+  invoiceDate ||= header.date;
+  invoiceNumber ||= header.number;
   return { invoiceDate, invoiceNumber, clientName, lineItems, tax: importedTax(subtotal, taxAmount, totals) };
 }
 
