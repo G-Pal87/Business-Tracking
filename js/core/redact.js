@@ -12,8 +12,10 @@ const PII_KEY = new RegExp([
   'e-?mail', 'phone', 'mobile', 'whatsapp', 'viber', '^tel$', '^fax$', 'iban', 'swift', '^bic$', 'account.?(number|no)$',
   'address', 'street', '^city$', 'zip', 'post.?code', 'postal', '^vat(number|no|id)?$', 'tax.?(id|number|no)$',
   'registration', 'passport', 'id.?(number|card|no)$', 'birth', '^dob$', 'nationality',
+  'vendor.?name', '^vendor$', 'supplier', '^label$', '^title$', '^body$', '^text$', '^tags$', '^(termination)?reason$',
+  '^message$', '^templates?$', 'billing.?code', '^by$', '(created|updated|deleted|exported)By$',
   'guest', 'tenant.?name', 'client.?name', 'customer', 'contact', 'payer', 'payee', 'owner.?name',
-  'person.?name', 'signature', 'ical', 'url$', '^link$', '^notes?$', 'memo', 'comment', 'summary', 'description'
+  'person.?name', 'signature', 'ical', 'url$', '^link$', 'notes?$', 'memo', 'comment', 'summary', 'description'
 ].join('|'), 'i');
 
 // Name-like keys are personal only inside these parts of the database
@@ -21,7 +23,8 @@ const PII_KEY = new RegExp([
 const NAME_KEY = /^(name|full.?name|first.?name|last.?name|display.?name|user.?name|file.?name|original.?name)$/i;
 const NAME_CONTEXTS = new Set([
   'users', 'tenants', 'clients', 'people', 'vendors', 'team', 'business', 'engagements',
-  'documents', 'receipt', 'receipts', 'attachments', 'files', 'guests', 'contacts', 'owners'
+  'documents', 'receipt', 'receipts', 'attachments', 'files', 'guests', 'contacts', 'owners',
+  'reservationExpenseRules'
 ]);
 
 // Embedded file contents (legacy documents/receipts/PDFs kept inline).
@@ -41,6 +44,17 @@ function redactLeaves(value) {
   return value;
 }
 
+// Change history stores old and new field values: keep only the ones that
+// can't identify anyone (numbers, dates, ids, fixed choices).
+const PLAIN_VALUE = /^[\d\s.,:+\-TZ]*$/;
+const PLAIN_FIELD = /^(status|currency|type|category|stream|source)$|Id$/;
+function redactChange(change) {
+  const personal = PII_KEY.test(change.field) || NAME_KEY.test(change.field);
+  const clean = v => (typeof v !== 'string' || (!personal && (PLAIN_FIELD.test(change.field) || PLAIN_VALUE.test(v)))
+    ? v : redactLeaves(v));
+  return { ...change, from: clean(change.from), to: clean(change.to) };
+}
+
 function walk(value, ancestors) {
   if (Array.isArray(value)) return value.map(v => walk(v, ancestors));
   if (!value || typeof value !== 'object') return value;
@@ -48,6 +62,9 @@ function walk(value, ancestors) {
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     if (DROP_KEY.test(k)) continue;
+    if (k === 'changes' && ancestors.includes('activityLog') && Array.isArray(v)) { out[k] = v.map(redactChange); continue; }
+    // A sync conflict's copy of a record: redact it as part of its collection.
+    if (k === 'lostVersion' && typeof value.collection === 'string') { out[k] = walk(v, [...ancestors, value.collection]); continue; }
     if (PII_KEY.test(k) || (inNameContext && NAME_KEY.test(k))) { out[k] = redactLeaves(v); continue; }
     if (BLOB_KEY.test(k) && typeof v === 'string' && v.length >= BLOB_MIN_LENGTH) {
       out[k] = `[removed: ${v.length} chars]`;

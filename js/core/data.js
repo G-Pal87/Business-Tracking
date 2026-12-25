@@ -120,7 +120,7 @@ export function toEUR(amount, currency, dateOrYear) {
       // No FX table configured at all — returning the raw HUF number as if
       // it were EUR would silently inflate totals ~300-400x. 0 undercounts,
       // but it's the safer failure mode for a financial aggregate.
-      console.warn('[BT] toEUR: no HUF FX rates configured — treating amount as 0 EUR instead of guessing');
+      _fxWarn('HUF:none', 'No HUF→EUR exchange rate is set, so HUF amounts are counted as 0 in EUR totals. Add a rate in Settings (HUF/EUR Annual Rates).');
       return 0;
     }
     let rate = exactYear ? yearRates[exactYear] : undefined;
@@ -498,6 +498,8 @@ export function softDelete(collection, id) {
     const c = byId('electricityCycles', item.electricityCycleId);
     if (c && !c.deletedAt && c.expenseId === item.id) {
       const { paidAt, invoiceAmount, invoiceCurrency, invoiceNo, expenseId, ...rest } = c;
+      // Kept on the deleted expense so restoring it can mark the bill paid again.
+      item.unpaidBill = { paidAt, invoiceAmount, invoiceCurrency, invoiceNo };
       upsert('electricityCycles', rest);
     }
   }
@@ -1950,18 +1952,121 @@ export function listDeletedRecords() {
   return records;
 }
 
-export function restoreRecord(collection, id) {
+function _undelete(collection, id) {
   const arr = state.db[collection];
-  if (!Array.isArray(arr)) return false;
+  if (!Array.isArray(arr)) return null;
   const item = arr.find(x => x.id === id);
-  if (!item || !item.deletedAt) return false;
+  if (!item || !item.deletedAt) return null;
   delete item.deletedAt;
   delete item.deletedBy;
   item.updatedAt = nextStamp(item.updatedAt);
   item.updatedBy = state.session?.username || 'system';
   _logActivity(collection, 'restore', item);
   markDirty(collection);
+  return item;
+}
+
+export function restoreRecord(collection, id) {
+  const item = _undelete(collection, id);
+  if (!item) return false;
+  runBatch(() => _relink(collection, item));
   return true;
+}
+
+// ── Restoring links ──────────────────────────────────────────────────────────
+// Deleting a record also undoes what hung off it (softDelete, deletePayment,
+// restoreInventoryStock). Restoring it puts those back, so nothing is left
+// half-linked and then paid or counted a second time.
+function _restoreWarn(message) {
+  try { toast(message, 'warning', 10000); } catch { /* no DOM (tests) */ }
+}
+
+function _relink(collection, item) {
+  if (collection === 'payments') _relinkPayment(item);
+  else if (collection === 'expenses') _relinkExpense(item);
+}
+
+function _relinkPayment(p) {
+  // Rent a vendor collected: the vendor's expense went with the payment.
+  const linked = p.linkedExpenseId ? byId('expenses', p.linkedExpenseId) : null;
+  if (linked?.deletedAt && linked.linkedPaymentId === p.id) _undelete('expenses', linked.id);
+  // Expenses the reservation rules had generated for it.
+  for (const e of (state.db.expenses || []).filter(x => x.deletedAt && x.deletedWithPayment === p.id)) {
+    const regenerated = (state.db.expenses || []).some(x => !x.deletedAt && x.isGenerated &&
+      x.reservationRuleId === e.reservationRuleId && x.reservationRef === e.reservationRef);
+    if (!regenerated && _undelete('expenses', e.id)) _relinkExpense(e);
+  }
+  // An upcoming Airbnb booking's forecast line was struck out with it.
+  if (p.source !== 'airbnb' || p.status !== 'pending' || !p.airbnbKey) return;
+  const month = (p.airbnbCheckIn || p.date || '').slice(0, 7);
+  const fc = (state.db.forecasts || []).find(f => !f.deletedAt && f.type === 'property' &&
+    f.entityId === p.propertyId && f.year === Number(month.slice(0, 4)));
+  const entry = fc && getForecastEntries(fc.id, month).find(e => e.bookingKey === p.airbnbKey);
+  if (entry && (entry.bookingStatus === 'removed' || entry.bookingStatus === 'cancelled')) {
+    upsertForecastEntry(fc.id, month, { ...entry, bookingStatus: 'pending',
+      overridden: entry.bookingStatus === 'removed' ? false : entry.overridden });
+  }
+}
+
+function _relinkExpense(e) {
+  delete e.deletedWithPayment;
+  if (e.inventoryItemId && e.inventoryQty) _takeInventoryStock(e);
+
+  if (e.linkedPaymentId && e.paidVia === 'rent_collected_by_vendor') {
+    const p = byId('payments', e.linkedPaymentId);
+    if (p?.deletedAt && p.linkedExpenseId === e.id) {
+      if (_undelete('payments', p.id)) _relinkPayment(p);
+    } else if (p && !p.deletedAt && !p.linkedExpenseId) {
+      upsert('payments', { ...p, collectedByVendorId: e.vendorId, linkedExpenseId: e.id, collectionMethod: 'vendor_cash' });
+    } else if (p && !p.deletedAt && p.linkedExpenseId !== e.id) {
+      _restoreWarn('This rent already has a newer "collected by vendor" expense, so the restored one may count the same cost twice. Check Expenses.');
+    }
+  }
+
+  if (e.electricityCycleId) {
+    const c = byId('electricityCycles', e.electricityCycleId);
+    const bill = e.unpaidBill || {};
+    delete e.unpaidBill;
+    if (!c || c.deletedAt) return;
+    if (!c.expenseId) {
+      const next = {
+        ...c, expenseId: e.id,
+        paidAt: bill.paidAt || e.date,
+        invoiceAmount: bill.invoiceAmount ?? e.amount,
+        invoiceCurrency: bill.invoiceCurrency || e.currency
+      };
+      if (bill.invoiceNo) next.invoiceNo = bill.invoiceNo;
+      upsert('electricityCycles', next);
+    } else if (c.expenseId !== e.id && byId('expenses', c.expenseId) && !byId('expenses', c.expenseId).deletedAt) {
+      _restoreWarn('This electricity bill has since been paid again, so the restored expense may count the same cost twice. Check Expenses.');
+    }
+  }
+}
+
+// The reverse of restoreInventoryStock: a restored expense uses its stock again.
+function _takeInventoryStock(expense) {
+  const item = byId('inventory', expense.inventoryItemId);
+  if (!item) return;
+  if (!item.batches) {
+    upsert('inventory', { ...item, stock: Math.max(0, (item.stock || 0) - expense.inventoryQty) });
+    return;
+  }
+  let batches, short = 0;
+  if (expense.inventoryBatches?.length) {
+    const taken = new Map(expense.inventoryBatches.map(c => [c.batchId, c.qty]));
+    batches = item.batches.map(b => {
+      if (!taken.has(b.id)) return b;
+      const left = (b.remaining ?? b.qty ?? 0) - taken.get(b.id);
+      if (left < 0) short -= left;
+      return { ...b, remaining: Math.max(0, left) };
+    });
+  } else {
+    const r = fifoDeduct(item, expense.inventoryQty, expense.date);
+    batches = r.updatedBatches;
+    short = r.deficit;
+  }
+  upsert('inventory', { ...item, batches });
+  if (short > 0) _restoreWarn(`Stock of ${item.name || 'an item'} ran short by ${short} while restoring an expense. Check Inventory.`);
 }
 
 // Permanent-delete tombstones: every id ever hard-deleted is recorded here
@@ -2015,17 +2120,16 @@ export function permanentlyDeleteRecord(collection, id) {
 
 export function restoreRecords(records) {
   let count = 0;
-  records.forEach(({ collection, id }) => {
-    const arr = state.db[collection];
-    if (!Array.isArray(arr)) return;
-    const item = arr.find(x => x.id === id);
-    if (!item || !item.deletedAt) return;
-    delete item.deletedAt;
-    delete item.deletedBy;
-    item.updatedAt = nextStamp(item.updatedAt);
-    item.updatedBy = state.session?.username || 'system';
-    _logActivity(collection, 'restore', item);
-    count++;
+  runBatch(() => {
+    // All of them first, so records selected together don't look missing to
+    // each other while their links are put back.
+    const restored = [];
+    for (const { collection, id } of records) {
+      const item = _undelete(collection, id);
+      if (item) restored.push([collection, item]);
+    }
+    for (const [collection, item] of restored) _relink(collection, item);
+    count = restored.length;
   });
   if (count > 0) markDirty();
   return count;
@@ -2276,14 +2380,14 @@ function _makeClaimTracker(reservationRef, categoryIndex) {
 // duplicate a category another rule already owns" check used everywhere
 // else. Returns a conflict descriptor (or null) instead of applying when
 // another rule already claimed this reservation's category.
-function _applyRuleGuarded(rule, payment, reservationRef, genIndex, tracker) {
+function _applyRuleGuarded(rule, payment, reservationRef, genIndex, tracker, tally = null) {
   const category = rule.category || 'cleaning';
   const owner = tracker.getOwner(category);
   if (owner && owner !== rule.id) {
     const ownerRule = byId('reservationExpenseRules', owner);
     return { category, reservationRef, ruleId: rule.id, ruleName: rule.name, ownerRuleId: owner, ownerRuleName: ownerRule?.name || owner };
   }
-  _applyOneRule(rule, payment, reservationRef, genIndex);
+  _applyOneRule(rule, payment, reservationRef, genIndex, tally);
   tracker.setOwner(category, rule.id);
   return null;
 }
@@ -2357,7 +2461,9 @@ export function formatRuleConflictWarning(conflicts) {
   return `${conflicts.length} duplicate expense${conflicts.length === 1 ? '' : 's'} skipped: ${lines.join('; ')}. Disable or recategorize one of the conflicting rules.`;
 }
 
-function _applyOneRule(rule, payment, reservationRef, genIndex = null) {
+// With `tally` ({ added, changed } sets) nothing is written: it only records
+// what would be. Not for inventory rules, which deduct stock along the way.
+function _applyOneRule(rule, payment, reservationRef, genIndex = null, tally = null) {
   const existing = genIndex
     ? (genIndex.get(rule.id + '|' + reservationRef) || null)
     : (state.db.expenses || []).find(e =>
@@ -2465,7 +2571,8 @@ function _applyOneRule(rule, payment, reservationRef, genIndex = null) {
   // a spurious "this was edited" signal that feeds false 3-way sync conflicts.
   if (existing && _sameExpenseFields(existing, candidate)) return;
 
-  upsert('expenses', candidate);
+  if (tally) (existing ? tally.changed : tally.added).add(reservationRef);
+  else upsert('expenses', candidate);
   // Keep the caller's bulk index current — without this, two payments sharing
   // a reservationRef in one bulk run (runAllReservationExpenseRules /
   // reapplyRuleToAllPayments) both missed the index and each generated its
@@ -2534,6 +2641,7 @@ export function removeReservationExpenses(payment, refMap = null) {
   for (const e of matches) {
     if (e.deletedAt) continue;
     restoreInventoryStock(e);
+    e.deletedWithPayment = payment.id; // restoring the payment brings it back
     softDelete('expenses', e.id);
   }
 }
@@ -2575,6 +2683,25 @@ export function reapplyRuleToAllPayments(rule, { allowInventory = false } = {}) 
   });
   const after = (state.db.expenses || []).filter(e => e.isGenerated && !e.deletedAt && e.reservationRuleId === rule.id).length;
   return { processed: payments.length, created: Math.max(0, after - before), conflicts };
+}
+
+// What reapplyRuleToAllPayments(rule) would do, without doing it: how many
+// past bookings would get a new expense, and how many existing ones change.
+export function previewRuleApplication(rule) {
+  const tally = { added: new Set(), changed: new Set() };
+  if (rule.enabled && rule.amountSource !== 'inventory') {
+    const genIndex = buildGeneratedExpenseIndex();
+    const categoryIndex = buildGeneratedExpenseCategoryIndex();
+    for (let pay of listActive('payments')) {
+      if (pay.stream !== 'short_term_rental' || !pay.propertyId || !isReservationNight(pay)) continue;
+      if (rule.propertyId && rule.propertyId !== pay.propertyId) continue;
+      const ref = pay.confirmationCode || pay.id;
+      pay = _wholeStay(pay);
+      _applyRuleGuarded(rule, pay, ref, genIndex, _makeClaimTracker(ref, categoryIndex), tally);
+    }
+  }
+  for (const ref of tally.added) tally.changed.delete(ref);
+  return { added: tally.added.size, changed: tally.changed.size };
 }
 
 // Apply every enabled rule to every matching short-term payment in one pass

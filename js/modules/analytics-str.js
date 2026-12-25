@@ -861,7 +861,7 @@ function buildWhyCard(data) {
   ].filter(([, v], i) => i === 0 || Math.abs(v) >= 0.5);
   const card = el('div', { class: 'card', style: 'margin-bottom:16px' });
   card.appendChild(el('div', { class: 'card-header' }, el('div', { class: 'card-title' }, 'Why the figures differ')));
-  const table = el('table', { style: 'border-collapse:collapse;font-size:12px;min-width:360px' });
+  const table = el('table', { style: 'border-collapse:collapse;font-size:12px;width:100%;max-width:520px' });
   const row = (label, value, bold) => table.appendChild(el('tr', {},
     el('td', { style: `padding:3px 24px 3px 0;${bold ? 'font-weight:700' : ''}` }, label),
     el('td', { style: `padding:3px 0;text-align:right;${bold ? 'font-weight:700' : ''}` }, formatEUR(value))));

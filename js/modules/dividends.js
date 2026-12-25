@@ -87,12 +87,12 @@ function getDataYears() {
   return [...y].sort().reverse();
 }
 
-function defaultYear() {
-  const now         = new Date();
-  const currentYear = String(now.getFullYear());
-  const years       = getDataYears();
-  if (!years.length) return currentYear;
-  return years[0]; // Most recent year with any data
+export function defaultYear() {   // (exported for tests)
+  const currentYear = String(new Date().getFullYear());
+  const years       = getDataYears(); // newest first
+  if (!years.length || years.includes(currentYear)) return currentYear;
+  // Nothing this year: the latest past year with data, else the earliest future one.
+  return years.find(y => y < currentYear) || years[years.length - 1];
 }
 
 function inYear(date, year) {
@@ -126,7 +126,7 @@ function ghsForAmount(amount, priorCum, recipient, date) {
   return ghsForDividendAmount(amount, priorCum, recipient, date);
 }
 
-function getOpProfit(year) {
+export function getOpProfit(year) {   // (exported for tests)
   const coPropIds = companyPropIds();
   const isCoRec   = r => isCompanyRecord(r, coPropIds);
 
@@ -136,7 +136,7 @@ function getOpProfit(year) {
   // Accrual basis (same as the tax estimate): every issued, non-draft,
   // non-cancelled invoice counts on its issue date, paid or not.
   const invoices = listActive('invoices').filter(i =>
-    isAccruedInvoice(i) && inYear(i.issueDate || i.date, year)
+    isAccruedInvoice(i) && inYear(i.issueDate || i.date, year) && isCoRec(i)
   );
   // Tax payments, VAT remittances and mortgage repayments aren't operating
   // costs (isDeductibleExpense) — deducting them understated the profit
@@ -384,7 +384,7 @@ function buildView() {
   const payoutRatio = afterTax > 0 ? (totalGross / afterTax) * 100 : 0;
 
   // ── KPI cards ────────────────────────────────────────────────────────────────
-  wrap.appendChild(el('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px;margin-bottom:20px' },
+  wrap.appendChild(el('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin-bottom:20px' },
     mkKpiCard({
       label: 'Operating Profit',
       value: fmtE(pnlData.opProfit),
@@ -665,7 +665,7 @@ function buildChartsSection(allDivs) {
   const section = el('div', { style: 'margin-bottom:20px' });
   section.appendChild(mkSectionLabel('History'));
 
-  const row = el('div', { style: 'display:grid;grid-template-columns:2fr 1fr;gap:16px' });
+  const row = el('div', { style: 'display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px' });
 
   // Precompute the same groupings the charts render, purely so the explain
   // popups below can show the actual input figures — does not change what
@@ -861,7 +861,7 @@ function buildAddForm(year) {
   const recipientSel = select([{ value: 'giorgos', label: G_LABEL }, { value: 'rita', label: R_LABEL }], 'giorgos');
   recipientSel.onchange = () => { formRecipient = recipientSel.value; updateGhsPreview(formAmount); };
 
-  const notesI = input({ type: 'text', placeholder: 'Notes (optional)', style: 'flex:1;min-width:140px' });
+  const notesI = input({ type: 'text', placeholder: 'Notes (optional)', style: 'flex:1;min-width:0;width:100%' });
   notesI.oninput = () => { formNotes = notesI.value; };
 
   const addBtn = button('+ Add Dividend', { variant: 'primary sm' });
@@ -887,7 +887,7 @@ function buildAddForm(year) {
     rebuildView();
   };
 
-  formBody.appendChild(el('div', { style: 'display:grid;grid-template-columns:150px 180px 130px 1fr auto;gap:0 14px;align-items:start' },
+  formBody.appendChild(el('div', { style: 'display:grid;grid-template-columns:150px 180px 130px minmax(0,1fr) auto;gap:0 14px;align-items:start' },
     formRow('Date', dateI),
     formRow('Gross Amount (€)', amountWrap),
     formRow('Recipient', recipientSel),

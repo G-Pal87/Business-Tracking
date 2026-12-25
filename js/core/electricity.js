@@ -63,7 +63,8 @@ function tenantFor(p, day) {
 
 function buildCycle(p, cfg, period, today) {
   const windowFrom = dayIn(period, cfg.windowFrom);
-  const windowTo = dayIn(period, Math.max(cfg.windowFrom, cfg.windowTo));
+  // A closing day before the opening day is in the following month.
+  const windowTo = dayIn(Number(cfg.windowTo) < Number(cfg.windowFrom) ? addMonthsYm(period, 1) : period, cfg.windowTo);
   const rec = recordOf(p.id, period);
   const tenant = tenantFor(p, windowFrom);
   const excluded = tenant?.electricityPaidBy === 'tenant';
@@ -275,7 +276,7 @@ export function goLink(baseUrl, t, text, propertyId) {
   return { via: ml.via, url: `${baseUrl}#go=${b64url(JSON.stringify(payload))}` };
 }
 
-const icsEscape = s => String(s).replace(/\\/g, '\\\\').replace(/;/g, '\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+const icsEscape = s => String(s).replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
 // Lines longer than 75 octets are folded (RFC 5545), never inside a UTF-8 character.
 function icsFold(line) {
   const enc = new TextEncoder();

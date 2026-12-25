@@ -24,6 +24,18 @@ function elapsedFraction(monthKey) {
   return Number(t.slice(8, 10)) / daysInMonth(Number(cur.slice(0, 4)), Number(cur.slice(5, 7)));
 }
 const ytdForecast = (months, field) => months.reduce((s, m) => s + (m[field] || 0) * elapsedFraction(m.key), 0);
+// The one rule for every variance on this page (summary, month rows, totals):
+// actuals against the forecast to date — see elapsedFraction.
+export function varianceToDate(months) {
+  return months.map(m => {
+    const fcToDate = m.forecastRev * elapsedFraction(m.key);
+    return { ...m, fcToDate, revVariance: m.actualRev - fcToDate };
+  });
+}
+const forecastVsActual = (type, entityId, year) => {
+  const r = getForecastVsActual(type, entityId, year);
+  return { ...r, months: varianceToDate(r.months) };
+};
 
 const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
@@ -326,13 +338,14 @@ function buildPropertySection(wrap) {
 
   const getAggregated = (year) => {
     const propIds = getSelIds();
-    const results = propIds.map(id => getForecastVsActual('property', id, year));
+    const results = propIds.map(id => forecastVsActual('property', id, year));
     const months = results[0].months.map((_, i) => ({
       key: results[0].months[i].key,
       forecastRev: results.reduce((s, r) => s + r.months[i].forecastRev, 0),
       forecastExp: results.reduce((s, r) => s + r.months[i].forecastExp, 0),
       actualRev:   results.reduce((s, r) => s + r.months[i].actualRev, 0),
       actualExp:   results.reduce((s, r) => s + r.months[i].actualExp, 0),
+      fcToDate:    results.reduce((s, r) => s + r.months[i].fcToDate, 0),
       revVariance: results.reduce((s, r) => s + r.months[i].revVariance, 0),
     }));
     const yearTarget = {
@@ -371,7 +384,7 @@ function buildPropertySection(wrap) {
     breakdownWrap.innerHTML = '';
     const years = getSelYears();
     const year = years[years.length - 1] || String(new Date().getFullYear());
-    const fcCache = new Map(selIds.map(id => [id, getForecastVsActual('property', id, year)]));
+    const fcCache = new Map(selIds.map(id => [id, forecastVsActual('property', id, year)]));
     const bCard = buildPropertyBreakdownCard(selIds, year, fcCache);
     breakdownWrap.appendChild(bCard);
     const bTw = bCard.querySelector('.table-wrap');
@@ -729,13 +742,14 @@ function buildServiceSection(wrap) {
 
   const getAggregated = (year) => {
     const streamIds = getSelIds();
-    const results = streamIds.map(id => getForecastVsActual('service', id, year));
+    const results = streamIds.map(id => forecastVsActual('service', id, year));
     const months = results[0].months.map((_, i) => ({
       key: results[0].months[i].key,
       forecastRev: results.reduce((s, r) => s + r.months[i].forecastRev, 0),
       forecastExp: results.reduce((s, r) => s + r.months[i].forecastExp, 0),
       actualRev:   results.reduce((s, r) => s + r.months[i].actualRev, 0),
       actualExp:   results.reduce((s, r) => s + r.months[i].actualExp, 0),
+      fcToDate:    results.reduce((s, r) => s + r.months[i].fcToDate, 0),
       revVariance: results.reduce((s, r) => s + r.months[i].revVariance, 0),
     }));
     const yearTarget = { revenue: results.reduce((s, r) => s + (r.yearTarget?.revenue || 0), 0) };
@@ -957,7 +971,7 @@ const FC_EXP_COLS = [
 const FC_VAR_COLS = [
   { key: 'label', label: 'Item', tip: 'Which figure this row shows: Forecast Revenue, Actual Revenue, or the Variance between them.' },
   { key: 'eur',   label: 'EUR', right: true, format: v => v === null ? '—' : formatEUR(v), tip: 'EUR amount for this line.' },
-  { key: 'pct',   label: '%',   right: true, tip: 'Variance as a percentage of Forecast Revenue: (Actual − Forecast) ÷ Forecast × 100.' }
+  { key: 'pct',   label: '%',   right: true, tip: 'Variance as a percentage of Forecast Revenue to date: (Actual − Forecast to date) ÷ Forecast to date × 100.' }
 ];
 const BOOKING_STATUS_LABELS = { pending: 'Pending', materialized: 'Paid', cancelled: 'Cancelled', removed: 'Removed' };
 
@@ -1028,8 +1042,8 @@ function buildMonthlyGrid(entityId, year, type, onChange) {
     <th class="right" style="cursor:help" title="Sum of paid payments (property) or paid invoices (service) actually recorded in this month, converted to EUR. Click a non-zero cell to see the underlying records.">Actual Revenue</th>
     <th class="right" style="cursor:help" title="Sum of actual expenses recorded in this month, excluding CapEx/renovation. Click a non-zero cell to see the underlying records.">Actual Expenses</th>
     <th class="right" style="cursor:help" title="Actual Revenue minus Actual Expenses for this month.">Actual Net</th>
-    <th class="right" style="cursor:help" title="Actual Revenue minus Forecast Revenue for this month. Click a cell for the forecast/actual/variance breakdown.">Rev Variance</th>
-    <th class="right" style="cursor:help" title="Rev Variance as a percentage of Forecast Revenue: (Actual − Forecast) ÷ Forecast × 100.">Var %</th>
+    <th class="right" style="cursor:help" title="Actual Revenue minus Forecast Revenue to date (current month in part, future months not counted) for this month. Click a cell for the forecast/actual/variance breakdown.">Rev Variance</th>
+    <th class="right" style="cursor:help" title="Rev Variance as a percentage of Forecast Revenue to date: (Actual − Forecast to date) ÷ Forecast to date × 100.">Var %</th>
   </tr></thead>`;
   const tb = el('tbody');
   renderRows();
@@ -1081,7 +1095,7 @@ function buildMonthlyGrid(entityId, year, type, onChange) {
         const m = fc.months?.[mk] || {};
         return (m.entries && m.entries.length > 0) || (type === 'property' && m.expenseEntries && m.expenseEntries.length > 0);
       });
-      // For long-term rental properties, getForecastVsActual() falls back to
+      // For long-term rental properties, forecastVsActual() falls back to
       // the lease schedule's rent (ltRentByMonth) for any month with no
       // explicit forecast.revenue set (fd.revenue == null). The flat
       // overwrite below always writes an explicit revenue (even 0), which
@@ -1120,7 +1134,7 @@ function buildMonthlyGrid(entityId, year, type, onChange) {
 
   function renderRows() {
     tb.innerHTML = '';
-    const { months, yearTarget } = getForecastVsActual(type, entityId, year);
+    const { months, yearTarget } = forecastVsActual(type, entityId, year);
     for (let i = 0; i < 12; i++) {
       const mData = months[i];
       const monthKey = mData.key;
@@ -1383,24 +1397,24 @@ function buildMonthlyGrid(entityId, year, type, onChange) {
         showAct ? formatEUR(actualNet) : '—'));
 
       // Rev Variance — clickable drill-down
-      const showVar = isPast || mData.actualRev > 0;
+      const showVar = isPast || mData.actualRev > 0 || mData.fcToDate > 0;
       const varCell = el('td', { class: `right num ${mData.revVariance >= 0 ? '' : 'danger'}` });
       varCell.textContent = showVar ? formatEUR(mData.revVariance) : '—';
       if (showVar) {
         varCell.style.cursor = 'pointer';
         varCell.title = 'Click for variance breakdown';
         varCell.onclick = () => drillDownModal(`Variance — ${MONTHS[i]}`, [
-          { label: 'Forecast Revenue',           eur: mData.forecastRev,   pct: '' },
+          { label: 'Forecast Revenue to date',   eur: mData.fcToDate,      pct: '' },
           { label: 'Actual Revenue',             eur: mData.actualRev,     pct: '' },
           { label: 'Variance (Actual − Forecast)', eur: mData.revVariance,
-            pct: mData.forecastRev > 0 ? ((mData.revVariance / mData.forecastRev) * 100).toFixed(1) + '%' : '—' },
+            pct: mData.fcToDate > 0 ? ((mData.revVariance / mData.fcToDate) * 100).toFixed(1) + '%' : '—' },
         ], FC_VAR_COLS);
       }
       tr.appendChild(varCell);
 
       // Var %
-      const varPct = mData.forecastRev > 0 && showVar
-        ? ((mData.revVariance / mData.forecastRev) * 100).toFixed(1) + '%' : '—';
+      const varPct = mData.fcToDate > 0 && showVar
+        ? ((mData.revVariance / mData.fcToDate) * 100).toFixed(1) + '%' : '—';
       tr.appendChild(el('td', { class: `right num ${mData.revVariance < 0 && showVar ? 'danger' : ''}` }, varPct));
       tb.appendChild(tr);
     }
@@ -1408,7 +1422,7 @@ function buildMonthlyGrid(entityId, year, type, onChange) {
   }
 
   function rebuildTotals() {
-    const { months, yearTarget } = getForecastVsActual(type, entityId, year);
+    const { months, yearTarget } = forecastVsActual(type, entityId, year);
     while (tb.rows.length > 12) tb.deleteRow(tb.rows.length - 1);
     appendTotals(months, yearTarget);
   }
@@ -1590,8 +1604,9 @@ function buildMonthlyGrid(entityId, year, type, onChange) {
     const actRev = months.reduce((s, m) => s + m.actualRev, 0);
     const actExp = months.reduce((s, m) => s + m.actualExp, 0);
     const actNet = actRev - actExp;
-    const variance = actRev - fcRev;
-    const varPct   = fcRev > 0 ? ((variance / fcRev) * 100).toFixed(1) + '%' : '—';
+    const fcToDate = months.reduce((s, m) => s + m.fcToDate, 0);
+    const variance = actRev - fcToDate;
+    const varPct   = fcToDate > 0 ? ((variance / fcToDate) * 100).toFixed(1) + '%' : '—';
 
     const tRow = el('tr', { style: 'font-weight:600;background:var(--bg-elev-2)' });
     tRow.appendChild(el('td', { style: 'font-size:11px;letter-spacing:.04em;cursor:help', title: 'Sum of the 12 months above for each column.' }, 'TOTAL'));
@@ -1719,14 +1734,15 @@ function buildAggregatedGrid(entityIds, year, type = 'property', onChange) {
     }));
   });
 
-  const results = entityIds.map(id => getForecastVsActual(type, id, year));
+  const results = entityIds.map(id => forecastVsActual(type, id, year));
   const months = results[0].months.map((_, i) => ({
     key: results[0].months[i].key,
     forecastRev: results.reduce((s, r) => s + r.months[i].forecastRev, 0),
     forecastExp: results.reduce((s, r) => s + r.months[i].forecastExp, 0),
     actualRev:   results.reduce((s, r) => s + r.months[i].actualRev, 0),
     actualExp:   results.reduce((s, r) => s + r.months[i].actualExp, 0),
-    revVariance: results.reduce((s, r) => s + r.months[i].revVariance, 0),
+    fcToDate:    results.reduce((s, r) => s + r.months[i].fcToDate, 0),
+      revVariance: results.reduce((s, r) => s + r.months[i].revVariance, 0),
   }));
   const yearTarget = {
     revenue:  results.reduce((s, r) => s + (r.yearTarget?.revenue || 0), 0),
@@ -1742,8 +1758,8 @@ function buildAggregatedGrid(entityIds, year, type = 'property', onChange) {
     <th class="right" style="cursor:help" title="Sum, across every selected entity, of actual paid revenue recorded in this month. Click a non-zero cell to see the underlying records.">Actual Revenue</th>
     <th class="right" style="cursor:help" title="Sum, across every selected entity, of actual expenses recorded in this month (excludes CapEx). Click a non-zero cell to see the underlying records.">Actual Expenses</th>
     <th class="right" style="cursor:help" title="Actual Revenue minus Actual Expenses for this month, summed across every selected entity.">Actual Net</th>
-    <th class="right" style="cursor:help" title="Actual Revenue minus Forecast Revenue for this month, summed across every selected entity. Click a cell for the forecast/actual/variance breakdown.">Rev Variance</th>
-    <th class="right" style="cursor:help" title="Rev Variance as a percentage of Forecast Revenue: (Actual − Forecast) ÷ Forecast × 100.">Var %</th>
+    <th class="right" style="cursor:help" title="Actual Revenue minus Forecast Revenue to date (current month in part, future months not counted) for this month, summed across every selected entity. Click a cell for the forecast/actual/variance breakdown.">Rev Variance</th>
+    <th class="right" style="cursor:help" title="Rev Variance as a percentage of Forecast Revenue to date: (Actual − Forecast to date) ÷ Forecast to date × 100.">Var %</th>
   </tr></thead>`;
   const tb = el('tbody');
 
@@ -1753,9 +1769,9 @@ function buildAggregatedGrid(entityIds, year, type = 'property', onChange) {
     const isPast = new Date(Number(year), i + 1, 0) < now;
     const net    = m.forecastRev - m.forecastExp;
     const actNet = m.actualRev - m.actualExp;
-    const showVar = isPast || m.actualRev > 0;
-    const varPct  = m.forecastRev > 0 && showVar
-      ? ((m.revVariance / m.forecastRev) * 100).toFixed(1) + '%' : '—';
+    const showVar = isPast || m.actualRev > 0 || m.fcToDate > 0;
+    const varPct  = m.fcToDate > 0 && showVar
+      ? ((m.revVariance / m.fcToDate) * 100).toFixed(1) + '%' : '—';
     const tr = el('tr');
     tr.appendChild(el('td', {}, MONTHS[i]));
 
@@ -1826,10 +1842,10 @@ function buildAggregatedGrid(entityIds, year, type = 'property', onChange) {
     if (showVar) {
       vCell.style.cursor = 'pointer'; vCell.title = 'Click for variance breakdown';
       vCell.onclick = () => drillDownModal(`Variance — ${MONTHS[i]}`, [
-        { label: 'Forecast Revenue',             eur: m.forecastRev, pct: '' },
+        { label: 'Forecast Revenue to date',     eur: m.fcToDate,    pct: '' },
         { label: 'Actual Revenue',               eur: m.actualRev,   pct: '' },
         { label: 'Variance (Actual − Forecast)', eur: m.revVariance,
-          pct: m.forecastRev > 0 ? ((m.revVariance / m.forecastRev) * 100).toFixed(1) + '%' : '—' },
+          pct: m.fcToDate > 0 ? ((m.revVariance / m.fcToDate) * 100).toFixed(1) + '%' : '—' },
       ], FC_VAR_COLS);
     }
     tr.appendChild(vCell);
@@ -1843,8 +1859,9 @@ function buildAggregatedGrid(entityIds, year, type = 'property', onChange) {
   const actRev = months.reduce((s, m) => s + m.actualRev, 0);
   const actExp = months.reduce((s, m) => s + m.actualExp, 0);
   const actNet = actRev - actExp;
-  const variance = actRev - fcRev;
-  const totVarPct = fcRev > 0 ? ((variance / fcRev) * 100).toFixed(1) + '%' : '—';
+  const fcToDate = months.reduce((s, m) => s + m.fcToDate, 0);
+  const variance = actRev - fcToDate;
+  const totVarPct = fcToDate > 0 ? ((variance / fcToDate) * 100).toFixed(1) + '%' : '—';
 
   const tRow = el('tr', { style: 'font-weight:600;background:var(--bg-elev-2)' });
   tRow.appendChild(el('td', { style: 'font-size:11px;letter-spacing:.04em;cursor:help', title: 'Sum of the 12 months above for each column, across every selected entity.' }, 'TOTAL'));
@@ -1888,16 +1905,17 @@ function buildAggregatedGrid(entityIds, year, type = 'property', onChange) {
 function buildPropertyBreakdownCard(selIds, year, fcCache) {
   const rows = selIds.map(id => {
     const prop = byId('properties', id);
-    const { months } = fcCache?.get(id) ?? getForecastVsActual('property', id, year);
+    const { months } = fcCache?.get(id) ?? forecastVsActual('property', id, year);
     const fcRev  = months.reduce((s, m) => s + m.forecastRev, 0);
     const fcExp  = months.reduce((s, m) => s + m.forecastExp, 0);
     const actRev = months.reduce((s, m) => s + m.actualRev, 0);
     const actExp = months.reduce((s, m) => s + m.actualExp, 0);
-    const revVar = actRev - fcRev;
+    const fcToDate = months.reduce((s, m) => s + m.fcToDate, 0);
+    const revVar = actRev - fcToDate;
     const sk     = prop?.type === 'short_term' ? 'short_term_rental' : 'long_term_rental';
-    return { id, prop, fcRev, fcExp, actRev, actExp, revVar,
+    return { id, prop, fcRev, fcToDate, fcExp, actRev, actExp, revVar,
              fcNet: fcRev - fcExp, actNet: actRev - actExp,
-             revVarPct: fcRev > 0 ? ((revVar / fcRev) * 100).toFixed(1) + '%' : '—',
+             revVarPct: fcToDate > 0 ? ((revVar / fcToDate) * 100).toFixed(1) + '%' : '—',
              stream: STREAMS[sk]?.short || sk };
   });
 
@@ -1911,7 +1929,7 @@ function buildPropertyBreakdownCard(selIds, year, fcCache) {
   t.innerHTML = `<thead><tr>
     <th title="Property name. Click a row for the monthly breakdown.">Property</th><th title="Short-term (Airbnb-style nightly rental) or long-term (leased) rental.">Stream</th>
     <th class="right" style="cursor:help" title="Forecasted revenue total for the selected year.">For. Rev</th><th class="right" style="cursor:help" title="Actual paid revenue total for the selected year.">Act. Rev</th>
-    <th class="right" style="cursor:help" title="Actual Revenue minus Forecast Revenue for the year.">Rev Var</th><th class="right" style="cursor:help" title="Rev Variance as a percentage of Forecast Revenue.">Var %</th>
+    <th class="right" style="cursor:help" title="Actual Revenue minus Forecast Revenue to date (current month in part, future months not counted) for the year.">Rev Var</th><th class="right" style="cursor:help" title="Rev Variance as a percentage of Forecast Revenue to date.">Var %</th>
     <th class="right" style="cursor:help" title="Forecasted expenses total for the selected year.">For. Exp</th><th class="right" style="cursor:help" title="Actual expenses total for the selected year (excludes CapEx).">Act. Exp</th>
     <th class="right" style="cursor:help" title="Forecast Revenue minus Forecast Expenses for the year.">For. Net</th><th class="right" style="cursor:help" title="Actual Revenue minus Actual Expenses for the year.">Act. Net</th>
   </tr></thead>`;
@@ -1920,13 +1938,13 @@ function buildPropertyBreakdownCard(selIds, year, fcCache) {
   rows.forEach(d => {
     const tr = el('tr', { style: 'cursor:pointer', title: 'Click for monthly breakdown' });
     tr.onclick = () => {
-      const { months } = getForecastVsActual('property', d.id, year);
+      const { months } = forecastVsActual('property', d.id, year);
       const mRows = months.map((m, i) => ({
         month:   MONTHS[i],
         fcRev:   formatEUR(m.forecastRev),
         actRev:  formatEUR(m.actualRev),
         revVar:  formatEUR(m.revVariance),
-        varPct:  m.forecastRev > 0 ? ((m.revVariance / m.forecastRev) * 100).toFixed(1) + '%' : '—',
+        varPct:  m.fcToDate > 0 ? ((m.revVariance / m.fcToDate) * 100).toFixed(1) + '%' : '—',
         fcExp:   formatEUR(m.forecastExp),
         actExp:  formatEUR(m.actualExp),
         actNet:  formatEUR(m.actualRev - m.actualExp),
@@ -1935,8 +1953,8 @@ function buildPropertyBreakdownCard(selIds, year, fcCache) {
         { key: 'month',  label: 'Month', tip: 'Calendar month within the selected year.' },
         { key: 'fcRev',  label: 'For. Rev',  right: true, tip: 'Forecasted revenue for this property/month.' },
         { key: 'actRev', label: 'Act. Rev',  right: true, tip: 'Actual paid revenue for this property/month.' },
-        { key: 'revVar', label: 'Variance',  right: true, tip: 'Actual Revenue minus Forecast Revenue for this property/month.' },
-        { key: 'varPct', label: 'Var %',     right: true, tip: 'Variance as a percentage of Forecast Revenue.' },
+        { key: 'revVar', label: 'Variance',  right: true, tip: 'Actual Revenue minus Forecast Revenue to date (current month in part, future months not counted) for this property/month.' },
+        { key: 'varPct', label: 'Var %',     right: true, tip: 'Variance as a percentage of Forecast Revenue to date.' },
         { key: 'fcExp',  label: 'For. Exp',  right: true, tip: 'Forecasted expenses for this property/month.' },
         { key: 'actExp', label: 'Act. Exp',  right: true, tip: 'Actual expenses for this property/month (excludes CapEx).' },
         { key: 'actNet', label: 'Act. Net',  right: true, tip: 'Actual Revenue minus Actual Expenses for this property/month.' },
@@ -1959,10 +1977,11 @@ function buildPropertyBreakdownCard(selIds, year, fcCache) {
   const tot = rows.reduce((a, d) => ({
     fcRev:  a.fcRev  + d.fcRev,  fcExp:  a.fcExp  + d.fcExp,
     actRev: a.actRev + d.actRev, actExp: a.actExp + d.actExp,
+    fcToDate: a.fcToDate + d.fcToDate,
     revVar: a.revVar + d.revVar, fcNet:  a.fcNet  + d.fcNet,
     actNet: a.actNet + d.actNet,
-  }), { fcRev: 0, fcExp: 0, actRev: 0, actExp: 0, revVar: 0, fcNet: 0, actNet: 0 });
-  const totVarPct = tot.fcRev > 0 ? ((tot.revVar / tot.fcRev) * 100).toFixed(1) + '%' : '—';
+  }), { fcRev: 0, fcToDate: 0, fcExp: 0, actRev: 0, actExp: 0, revVar: 0, fcNet: 0, actNet: 0 });
+  const totVarPct = tot.fcToDate > 0 ? ((tot.revVar / tot.fcToDate) * 100).toFixed(1) + '%' : '—';
   const tRow = el('tr', { style: 'font-weight:600;background:var(--bg-elev-2)' });
   tRow.appendChild(el('td', { style: 'font-size:11px;letter-spacing:.04em;cursor:help', title: 'Sum of every row above, for each column.' }, 'TOTAL'));
   tRow.appendChild(el('td', { style: 'font-size:11px;letter-spacing:.04em' }, ''));
@@ -1986,13 +2005,14 @@ function buildStreamBreakdownCard(selIds, year, fcCache) {
   selIds.forEach(id => {
     const prop = byId('properties', id);
     const sk   = prop?.type === 'short_term' ? 'short_term_rental' : 'long_term_rental';
-    const { months } = fcCache?.get(id) ?? getForecastVsActual('property', id, year);
+    const { months } = fcCache?.get(id) ?? forecastVsActual('property', id, year);
     const fcRev  = months.reduce((s, m) => s + m.forecastRev, 0);
     const fcExp  = months.reduce((s, m) => s + m.forecastExp, 0);
     const actRev = months.reduce((s, m) => s + m.actualRev, 0);
     const actExp = months.reduce((s, m) => s + m.actualExp, 0);
-    const cur = streamMap.get(sk) || { fcRev: 0, fcExp: 0, actRev: 0, actExp: 0, count: 0 };
-    streamMap.set(sk, { fcRev: cur.fcRev + fcRev, fcExp: cur.fcExp + fcExp,
+    const fcToDate = months.reduce((s, m) => s + m.fcToDate, 0);
+    const cur = streamMap.get(sk) || { fcToDate: 0, fcRev: 0, fcExp: 0, actRev: 0, actExp: 0, count: 0 };
+    streamMap.set(sk, { fcToDate: cur.fcToDate + fcToDate, fcRev: cur.fcRev + fcRev, fcExp: cur.fcExp + fcExp,
       actRev: cur.actRev + actRev, actExp: cur.actExp + actExp, count: cur.count + 1 });
   });
 
@@ -2008,15 +2028,15 @@ function buildStreamBreakdownCard(selIds, year, fcCache) {
   t.innerHTML = `<thead><tr>
     <th title="Short-term (Airbnb-style nightly rental) or long-term (leased) rental. Click a row for the underlying properties.">Stream</th><th class="right" style="cursor:help" title="Number of selected properties in this stream.">Properties</th>
     <th class="right" style="cursor:help" title="Forecasted revenue total for the selected year, summed across this stream's properties.">For. Rev</th><th class="right" style="cursor:help" title="Actual paid revenue total for the selected year, summed across this stream's properties.">Act. Rev</th>
-    <th class="right" style="cursor:help" title="Actual Revenue minus Forecast Revenue for the year.">Rev Var</th><th class="right" style="cursor:help" title="Rev Variance as a percentage of Forecast Revenue.">Var %</th>
+    <th class="right" style="cursor:help" title="Actual Revenue minus Forecast Revenue to date (current month in part, future months not counted) for the year.">Rev Var</th><th class="right" style="cursor:help" title="Rev Variance as a percentage of Forecast Revenue to date.">Var %</th>
     <th class="right" style="cursor:help" title="Forecasted expenses total for the selected year, summed across this stream's properties.">For. Exp</th><th class="right" style="cursor:help" title="Actual expenses total for the selected year (excludes CapEx), summed across this stream's properties.">Act. Exp</th>
     <th class="right" style="cursor:help" title="Forecast Revenue minus Forecast Expenses for the year.">For. Net</th><th class="right" style="cursor:help" title="Actual Revenue minus Actual Expenses for the year.">Act. Net</th>
   </tr></thead>`;
   const tb = el('tbody');
 
   [...streamMap.entries()].forEach(([sk, d]) => {
-    const revVar = d.actRev - d.fcRev;
-    const varPct = d.fcRev > 0 ? ((revVar / d.fcRev) * 100).toFixed(1) + '%' : '—';
+    const revVar = d.actRev - d.fcToDate;
+    const varPct = d.fcToDate > 0 ? ((revVar / d.fcToDate) * 100).toFixed(1) + '%' : '—';
     const fcNet  = d.fcRev - d.fcExp;
     const actNet = d.actRev - d.actExp;
     const tr = el('tr', { style: 'cursor:pointer', title: 'Click for underlying properties' });
@@ -2025,19 +2045,20 @@ function buildStreamBreakdownCard(selIds, year, fcCache) {
         .filter(id => { const p = byId('properties', id); return (p?.type === 'short_term' ? 'short_term_rental' : 'long_term_rental') === sk; })
         .map(id => {
           const p = byId('properties', id);
-          const { months } = getForecastVsActual('property', id, year);
+          const { months } = forecastVsActual('property', id, year);
           const fRev = months.reduce((s, m) => s + m.forecastRev, 0);
           const aRev = months.reduce((s, m) => s + m.actualRev, 0);
+          const toDate = months.reduce((s, m) => s + m.fcToDate, 0);
           return { name: p?.name || id, fcRev: formatEUR(fRev), actRev: formatEUR(aRev),
-            revVar: formatEUR(aRev - fRev),
-            varPct: fRev > 0 ? ((aRev - fRev) / fRev * 100).toFixed(1) + '%' : '—' };
+            revVar: formatEUR(aRev - toDate),
+            varPct: toDate > 0 ? ((aRev - toDate) / toDate * 100).toFixed(1) + '%' : '—' };
         });
       drillDownModal(`${STREAMS[sk]?.label || sk} — Properties`, propRows, [
         { key: 'name',   label: 'Property', tip: 'Property name.' },
         { key: 'fcRev',  label: 'For. Rev',  right: true, tip: 'Forecasted revenue total for the selected year.' },
         { key: 'actRev', label: 'Act. Rev',  right: true, tip: 'Actual paid revenue total for the selected year.' },
-        { key: 'revVar', label: 'Variance',  right: true, tip: 'Actual Revenue minus Forecast Revenue for the year.' },
-        { key: 'varPct', label: 'Var %',     right: true, tip: 'Variance as a percentage of Forecast Revenue.' },
+        { key: 'revVar', label: 'Variance',  right: true, tip: 'Actual Revenue minus Forecast Revenue to date (current month in part, future months not counted) for the year.' },
+        { key: 'varPct', label: 'Var %',     right: true, tip: 'Variance as a percentage of Forecast Revenue to date.' },
       ]);
     };
     tr.appendChild(el('td', {}, STREAMS[sk]?.label || sk));

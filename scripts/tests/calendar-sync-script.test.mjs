@@ -62,7 +62,12 @@ test('fetches every property, writes encrypted calendars.json, closes booked nig
   const nights = [0, 1, 2, 3, 4, 5, 6].map(n => ({ date: day(n), currency: 'EUR', status: 'open', amount: 100, basis: 'target' }));
   put('rates-feed', 'exports/daily-rates/p1.json', { schema: 'str-daily-rates/v1', rates: nights });
   put('rates-feed', 'exports/daily-rates/p2.json', { schema: 'str-daily-rates/v1', rates: nights });
-  assert.equal(await main(), 0);
+  const lines = [], realLog = console.log;
+  console.log = (...a) => { lines.push(a.join(' ')); };
+  try { assert.equal(await main(), 0); } finally { console.log = realLog; }
+  assert.ok(lines.some(l => l.includes('2 calendar(s) read, 1 block(s) in total')));
+  assert.ok(lines.some(l => l.includes('closed 2 newly booked night(s)')));
+  assert.ok(!lines.some(l => /\bp[12]\b/.test(l)));   // the public log never says which property is booked
   const envText = files.get('data:data/calendars.json').text;
   assert.match(envText, /^\{"enc":1,"iv":/);                       // encrypted envelope, nothing readable
   // (a long, distinctive marker: 2-character strings turn up in random ciphertext by chance)

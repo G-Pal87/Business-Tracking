@@ -603,7 +603,11 @@ function openEngagementForm(eng) {
   const e = { ...eng };
   const body = el('div', {});
   const clients = listActive('clients');
-  const clientS = select(clients.map(c => ({ value: c.id, label: c.name })), e.clientId || (clients[0]?.id || ''));
+  // A deleted client must not silently become the first one in the list.
+  const clientGone = !!e.clientId && !clients.some(c => c.id === e.clientId);
+  const clientOpts = clients.map(c => ({ value: c.id, label: c.name }));
+  if (clientGone) clientOpts.unshift({ value: '', label: '— client was deleted: choose one —' });
+  const clientS = select(clientOpts, clientGone ? '' : (e.clientId || clients[0]?.id || ''));
   const people = (state.db.people || []).filter(p => p.active !== false);
   const personS = select(people.map(p => ({ value: p.id, label: p.name })), e.personId || (people[0]?.id || ''));
   const rateI = input({ type: 'number', value: e.dailyRate ?? '', min: 0, step: 1 });
@@ -618,6 +622,7 @@ function openEngagementForm(eng) {
     'Unused quota from this year onward auto-rolls into the carry bank once each year ends. Years before this never contribute, even if nothing was logged for them.'));
 
   const save = button('Save', { variant: 'primary', onClick: () => {
+    if (!clientS.value) { toast('Choose a client', 'warning'); return; }
     const current = state.db.settings?.engagements || [];
     const values = { clientId: clientS.value, personId: personS.value, dailyRate: Number(rateI.value) || 0, annualQuota: Number(quotaI.value) || 0, currency: curS.value, quotaStartYear: Number(quotaYearI.value) || new Date().getFullYear() };
     const list = current.some(x => x.id === e.id)
@@ -638,7 +643,7 @@ async function createMonthInvoice(eng, year, monthIdx) {
   if (b.invoiceId) { toast(`${MONTHS[monthIdx]} ${year} has already been invoiced`, 'warning'); return; }
   if (b.billable <= 0) { toast('No billable days this month', 'warning'); return; }
   const client = byId('clients', eng.clientId);
-  if (!client) { toast('Engagement client not found', 'danger'); return; }
+  if (!client || client.deletedAt) { toast('This engagement’s client was deleted — choose another under ⚙ Engagement', 'danger', 6000); return; }
 
   const monthLabel = `${MONTHS[monthIdx]} ${year}`;
   const issue = lastDayOfMonth(year, monthIdx);

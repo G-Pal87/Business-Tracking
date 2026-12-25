@@ -36,6 +36,19 @@ function build() {
   return wrap;
 }
 
+// Everyone shares one GitHub token and one encryption key, so removing a user
+// only removes their sign-in.
+export function removalWarning(username) {
+  return `Delete user "${username}"?\n\n` +
+    'WARNING: this does NOT remove their access to your data. Everyone shares the same GitHub token and the same encryption key, ' +
+    'so someone who kept them can still read and change everything.\n\n' +
+    'To really lock them out, after deleting:\n' +
+    '1. Create a new GitHub token and delete the old one on GitHub (Settings → GitHub Storage).\n' +
+    '2. Generate a new encryption key (Settings → Encryption).\n' +
+    '3. Give the new token and key to the people who should still have access.\n\n' +
+    'Anything they already copied stays with them.';
+}
+
 function renderTable(container, wrap) {
   container.innerHTML = '';
   const users = listActive('users');
@@ -65,10 +78,10 @@ function renderTable(container, wrap) {
           toast('Cannot delete the last admin account — promote another user first', 'danger');
           return;
         }
-        const ok = await confirmDialog(`Delete user "${u.username}"?`, { danger: true, okLabel: 'Delete' });
+        const ok = await confirmDialog(removalWarning(u.username), { title: 'Delete user', danger: true, okLabel: 'Delete' });
         if (!ok) return;
         softDelete('users', u.id);
-        toast('User deleted', 'success');
+        toast('User deleted. They keep access until you replace the GitHub token and the encryption key.', 'warning', 10000);
         const c = document.getElementById('content');
         c.innerHTML = '';
         c.appendChild(build());

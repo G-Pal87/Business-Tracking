@@ -607,6 +607,20 @@ export function applyDbConfig(ghCfg) {
   writeCfg();
 }
 
+// Whether applying a setup link needs the user's OK, and what to ask. A device
+// that is already set up is asked before the link changes where it saves (repo,
+// branch or file) or which token it uses; a link carrying a token is always
+// asked about.
+export function setupLinkPrompt(link, linkToken = '') {
+  const g = state.github;
+  const at = l => `${l.owner}/${l.repo} (branch ${l.branch || 'main'}, file ${l.dbPath || DEFAULT_DB_PATH})`;
+  const differs = !!g.owner && (at(g) !== at(link) || !!(linkToken && g.token && linkToken !== g.token));
+  const message = differs
+    ? `This link changes where this browser saves data.\n\nNow: ${at(g)}\nNew: ${at(link)}${linkToken ? '\nIt also sets a GitHub token.' : ''}\n\nOnly continue if you trust whoever sent it.`
+    : `This link sets this browser up to save data to ${at(link)}${linkToken ? ' and stores the GitHub token it contains' : ''}. Only continue if you trust whoever sent it.`;
+  return { ask: differs || !!linkToken, differs, message };
+}
+
 // Throws (synchronously, before changing anything) on a malformed
 // owner/repo/branch/path — see validateLocation.
 export function saveConfig({ owner, repo, branch, dbPath, token }) {
@@ -1242,13 +1256,7 @@ async function doPushDb(message = 'Update data') {
       const moved = await followBootstrapMove({ owner, repo, branch: branch || 'main', dbPath });
       throw dbNotFoundError(moved);
     }
-    if (merged._newConflicts?.length) {
-      const n = merged._newConflicts.length;
-      notify('sync-conflicts', merged._newConflicts);
-      import('./ui.js').then(({ toast }) =>
-        toast(`${n} record${n === 1 ? ' was' : 's were'} edited on two devices at the same time. The later edit was kept; the other version is in Settings → Sync conflicts (below Trash) if you need it.`, 'warning', 12000)
-      ).catch(() => {});
-    }
+    if (merged._newConflicts?.length) announceConflicts(merged._newConflicts);
 
     state.github.sha          = newSha;
     _dbMissingTarget = null;
@@ -1606,7 +1614,8 @@ function recordConflicts(result, conflicts, now) {
   const list = Array.isArray(result.syncConflicts) ? result.syncConflicts.filter(c => !c.deletedAt && now - (c.createdAt || 0) < CONFLICT_KEEP_MS) : [];
   for (const c of conflicts) {
     list.push({
-      id: `cfl_${c.collection}_${c.id}_${now}`,
+      // Two lost versions of one record must not share an id.
+      id: `cfl_${c.collection}_${c.id}_${now}` + (list.some(x => x.recordId === c.id && x.createdAt === now) ? `_${list.length}` : ''),
       collection: c.collection,
       recordId: c.id,
       kept: c.kept,
@@ -1618,6 +1627,32 @@ function recordConflicts(result, conflicts, now) {
     });
   }
   result.syncConflicts = list.slice(-200);
+}
+
+// An edit made here since the last sync (`mine`) that loses to a later edit of
+// the same record (`theirs`), found while loading or resyncing — no push, so
+// mergeDb never sees it. Returns the conflict to record, or null.
+const CONFLICT_UNREPORTED = new Set(['syncConflicts', 'activityLog']);
+function lostEdit(col, mine, theirs) {
+  if (CONFLICT_UNREPORTED.has(col) || sameContent(mine, theirs)) return null;
+  if (!((theirs.updatedAt || 0) > (mine.updatedAt || 0))) return null;
+  return {
+    collection: col, id: mine.id, kept: 'remote', lost: structuredClone(mine),
+    localUpdatedBy: mine.updatedBy ?? null, remoteUpdatedBy: theirs.updatedBy ?? null
+  };
+}
+
+// Same notice as after a push; each lost version is announced once per session.
+const _announced = new Set();
+function announceConflicts(conflicts) {
+  const fresh = conflicts.filter(c => !_announced.has(`${c.collection}:${c.id}:${c.lost?.updatedAt}`));
+  if (!fresh.length) return;
+  for (const c of fresh) _announced.add(`${c.collection}:${c.id}:${c.lost?.updatedAt}`);
+  const n = fresh.length;
+  notify('sync-conflicts', fresh);
+  import('./ui.js').then(({ toast }) =>
+    toast(`${n} record${n === 1 ? ' was' : 's were'} edited on two devices at the same time. The later edit was kept; the other version is in Settings → Sync conflicts (below Trash) if you need it.`, 'warning', 12000)
+  ).catch(() => {});
 }
 
 // Plain (non-record) top-level fields — `settings`, `appConfig` — used to be
@@ -1657,6 +1692,8 @@ export function resyncDb(remote, local, { owned = false } = {}) {
   // saw it on GitHub, and the next reload's mergeLocalPending would then read
   // that false confirmation as "remote must have deleted this" and drop it.
   let staleFetch = false;
+  // Edits still unpushed (made after the last sync) that the remote overtook.
+  const conflicts = [];
   // Union of every id ever permanently deleted, from either side — see
   // recordTombstone() in data.js.
   const tombstones = unionTombstones(remote?._tombstones, local?._tombstones);
@@ -1707,6 +1744,9 @@ export function resyncDb(remote, local, { owned = false } = {}) {
         // fetch is stale with respect to that record.
         map.set(item.id, item);
         staleFetch = true;
+      } else if (local._syncedAt && item.updatedAt > local._syncedAt) {
+        const lost = lostEdit(col, item, rv);
+        if (lost) conflicts.push(lost);
       }
       // else: remote is same-age or newer → already in map, keep remote.
     }
@@ -1728,6 +1768,11 @@ export function resyncDb(remote, local, { owned = false } = {}) {
   }
   // Nothing local is unpushed when resync runs, so the result IS the
   // last-synced state of the plain fields.
+  if (conflicts.length) {
+    recordConflicts(result, conflicts, Date.now());
+    announceConflicts(conflicts);
+    staleFetch = true; // keeps the sync marker and makes app.js push the note
+  }
   result._syncedPlain = plainFieldsOf(result);
   result._staleFetch = staleFetch;
   return result;
@@ -1818,6 +1863,7 @@ export function mergeLocalPending(remoteDb, localCache) {
   const cols   = new Set([...Object.keys(remoteDb || {}), ...Object.keys(localCache || {})]);
   const result = {};
   let   hasLocalChanges = false;
+  const conflicts = [];
 
   // _syncedAt is stamped onto the local cache every time we successfully pull
   // from GitHub. A local record can only override remote if it was modified
@@ -1909,6 +1955,11 @@ export function mergeLocalPending(remoteDb, localCache) {
         // this is a genuine offline edit — apply it.
         merged.set(item.id, item);
         hasLocalChanges = true;
+      } else if (syncedAt && item.updatedAt > syncedAt) {
+        // Edited here after the last sync, but someone else edited it later.
+        // (No safety margin here: it would report edits already pushed.)
+        const lost = lostEdit(col, item, remoteItem);
+        if (lost) conflicts.push(lost);
       }
       // Otherwise: remote is same age or newer, or we have no sync baseline → remote wins
     }
@@ -1939,6 +1990,11 @@ export function mergeLocalPending(remoteDb, localCache) {
     result[col] = [...merged.values()];
   }
 
+  if (conflicts.length) {
+    recordConflicts(result, conflicts, Date.now());
+    announceConflicts(conflicts);
+    hasLocalChanges = true; // the kept copy of the lost version still has to be pushed
+  }
   result._syncedPlain = plainFieldsOf(remoteDb);
   result._hasLocalChanges = hasLocalChanges;
   return result;
@@ -1992,13 +2048,20 @@ function stripHeavyFields(db) {
 // Journals are applied on load (applyPendingJournals) and removed once the
 // edits they carry have been pushed.
 const JOURNAL_PREFIX = 'bt_pending_';
+// A duplicated tab starts with a copy of sessionStorage, so the id is only
+// stored there while the page is being left (for the reload to pick up). An
+// open tab has none to copy, and the duplicate makes its own.
+const TAB_ID_SS_KEY = 'bt_tab_id';
 const TAB_ID = (() => {
   try {
-    let id = sessionStorage.getItem('bt_tab_id');
-    if (!id) { id = crypto.randomUUID(); sessionStorage.setItem('bt_tab_id', id); }
+    const id = sessionStorage.getItem(TAB_ID_SS_KEY) || crypto.randomUUID();
+    sessionStorage.removeItem(TAB_ID_SS_KEY);
     return id;
   } catch { return crypto.randomUUID(); }
 })();
+globalThis.addEventListener?.('pagehide', () => { try { sessionStorage.setItem(TAB_ID_SS_KEY, TAB_ID); } catch { /* ignore */ } });
+// Back from the back/forward cache: the page is open again.
+globalThis.addEventListener?.('pageshow', () => { try { sessionStorage.removeItem(TAB_ID_SS_KEY); } catch { /* ignore */ } });
 const OWN_JOURNAL_KEY = JOURNAL_PREFIX + TAB_ID;
 let _appliedJournalKeys = [];
 
@@ -2043,6 +2106,9 @@ export function computeJournal(db, base) {
 export async function applyPendingJournals(db) {
   let applied = 0;
   const keys = [];
+  const overtaken = []; // [col, journal record, the newer record `db` held]
+  const loaded = new Map(Object.entries(db).filter(([, v]) => Array.isArray(v))
+    .map(([col, v]) => [col, new Map(v.map(x => [x.id, x]))]));
   for (const key of journalKeys()) {
     let j;
     try { j = await decryptEnvelopeToJson(JSON.parse(localStorage.getItem(key))); }
@@ -2052,6 +2118,8 @@ export async function applyPendingJournals(db) {
       if (!Array.isArray(db[col])) db[col] = [];
       const ix = new Map(db[col].map((x, i) => [x.id, i]));
       for (const item of items) {
+        const newer = loaded.get(col)?.get(item.id);
+        if (newer) overtaken.push([col, item, newer]);
         const i = ix.get(item.id);
         if (i === undefined) { db[col].push(item); ix.set(item.id, db[col].length - 1); applied++; }
         else if ((item.updatedAt || 0) > (db[col][i].updatedAt || 0)) { db[col][i] = item; applied++; }
@@ -2070,6 +2138,19 @@ export async function applyPendingJournals(db) {
       }
       applied += newTs.length;
     }
+  }
+  // Journal edits older than what was loaded are not applied: keep a copy,
+  // unless this same version is already listed.
+  const conflicts = [];
+  for (const [col, item, newer] of overtaken) {
+    const lost = lostEdit(col, item, newer);
+    const listed = c => c.collection === col && c.recordId === item.id && c.lostVersion?.updatedAt === item.updatedAt;
+    if (lost && !(db.syncConflicts || []).some(listed) && !conflicts.some(c => c.collection === col && c.id === item.id && c.lost.updatedAt === item.updatedAt)) conflicts.push(lost);
+  }
+  if (conflicts.length) {
+    recordConflicts(db, conflicts, Date.now());
+    announceConflicts(conflicts);
+    applied += conflicts.length;
   }
   _appliedJournalKeys = keys.filter(k => k !== OWN_JOURNAL_KEY);
   return applied;
@@ -2186,6 +2267,24 @@ export function flushLocalCache() {
     }
   }
   return _cacheWriteChain || Promise.resolve();
+}
+
+// The local cache is only written under the data key, and can only be read
+// back after a reload if that key is stored on this device. Returns the warning
+// to show while that is not so ('' otherwise). When it becomes so, what is
+// already in memory is saved at once rather than at the next edit.
+let _keptNothing = false;
+export function unsavedDeviceWarning() {
+  if (!isUnlocked() || !hasWrappedKeyConfigured()) {
+    _keptNothing = true;
+    return 'Nothing you enter here is being saved yet. If you reload or close this page it will be lost, including a new account. To fix this, set up the encryption key in Settings → Encryption'
+      + (state.github.token ? '.' : ', then add a GitHub token in Settings → GitHub.');
+  }
+  if (_keptNothing && state.db?.users?.length && !_pendingEncryptedCache) {
+    _keptNothing = false;
+    saveLocalCache(state.db);
+  }
+  return '';
 }
 
 // ── File storage (invoice PDFs, etc.) ────────────────────────────────────────

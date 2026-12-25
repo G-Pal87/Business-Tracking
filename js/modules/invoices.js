@@ -759,7 +759,7 @@ export function openBuilder(existing, { onSaved, defaults = null } = {}) {
   const linesList = el('div', { class: 'line-items' });
   linesWrap.appendChild(linesList);
 
-  const addServiceSel = select([{ value: '', label: 'Add service...' }, ...(state.db.services || []).map(s => ({ value: s.id, label: `${s.name} (${formatMoney(s.defaultRate, s.currency, { maxFrac: 0 })}/${s.unit})` }))], '');
+  const addServiceSel = select([{ value: '', label: 'Add service...' }, ...listActive('services').map(s => ({ value: s.id, label: `${s.name} (${formatMoney(s.defaultRate, s.currency, { maxFrac: 0 })}/${s.unit})` }))], '');
   const addCustomBtn = button('+ Custom line', { onClick: () => addLine({ description: '', quantity: 1, unit: 'project', rate: 0, total: 0 }) });
   const addBar = el('div', { class: 'flex gap-8' });
   addBar.appendChild(addServiceSel);

@@ -1877,31 +1877,13 @@ function openCSVImport() {
     if (completedFile) {
       const text = await completedFile.text();
       const rows = mergeReservationRows(parseAirbnbCSV(text));
-      const csvKeys = completedCsvKeySet(rows);
-      // Only properties this CSV actually mentions can have orphans detected
-      // against it — a per-listing/per-account export naturally won't include
-      // every other property's transactions, and that's not evidence they
-      // were removed from Airbnb. Without this, importing a CSV that only
-      // covers e.g. 2 of your 5 properties would wipe out real payment
-      // history for the other 3, since none of their codes appear here.
-      const csvRanges = csvDateRangesByProperty(rows, findProp);
       const allPays = listActivePayments();
-      // status !== 'pending' matches the apply step's own removal loop below —
-      // pending payments come from the separate pending-CSV and are never
-      // touched by a completed-CSV import. Without this guard here, the
-      // preview counted them as "to remove" even though the apply step always
-      // skips them, so the preview's count never matched what actually got
-      // removed after confirming.
-      const toDeleteRows = allPays
-        .filter(p => isCompletedCsvOrphan(p, csvKeys, csvRanges))
+      const { pairs, orphans } = planCompletedImport(rows, allPays, findProp);
+      const toDeleteRows = orphans
         .map(p => ({ ...p, propName: byId('properties', p.propertyId)?.name || '—',
           reason: 'Airbnb key no longer present in this completed-payout export — reservation appears cancelled/removed on Airbnb' }));
 
       const addedRows = [], updatedRows = [], unchangedRows = [], skippedRows = [];
-      const removed = new Set(toDeleteRows.map(p => p.id));
-      const pairs = matchCompletedRows(
-        rows.map(row => ({ row, propertyId: findProp(row.listing)?.id })).filter(x => x.propertyId),
-        allPays.filter(p => !removed.has(p.id)));
       let next = 0;
       for (const row of rows) {
         const pmatch = findProp(row.listing);
@@ -2125,18 +2107,10 @@ function openCSVImport() {
         break completedBlock;
       }
 
-      // Collect keys and confirmation codes present in the CSV
-      const csvKeys = completedCsvKeySet(rows);
-      const csvReservationCodes = new Set(
-        rows.filter(r => r.type.toLowerCase() === 'reservation').map(r => r.confirmationCode).filter(Boolean)
-      );
-      // Only properties this CSV actually mentions can have orphans detected
-      // against it — see matching comment in updatePreview above. Otherwise a
-      // CSV covering only some properties would wipe out real payment history
-      // for every other property, since none of their codes appear here.
-      // ...and only within the date span this CSV covers for that property
-      // (see csvDateRangesByProperty) — same rule as the preview.
-      const csvRanges = csvDateRangesByProperty(rows, findProp);
+      // Which record each line stands for, and which records the file dropped.
+      // Orphans are only looked for on properties this CSV mentions, within the
+      // date span it covers for each (see csvDateRangesByProperty).
+      const { pairs, orphans } = planCompletedImport(rows, listActivePayments(), findProp);
 
       // Remove orphaned completed payments (airbnbKey set but not in CSV).
       // Never delete pending payments — they come from a separate CSV and aren't
@@ -2144,12 +2118,10 @@ function openCSVImport() {
       // Pre-index generated expenses by reservationRef so each removal is O(1)
       // instead of scanning all expenses per orphaned payment.
       const orphanRefMap = buildReservationExpenseRefMap();
-      for (const p of listActivePayments()) {
-        if (isCompletedCsvOrphan(p, csvKeys, csvRanges)) {
-          removeReservationExpenses(p, orphanRefMap);
-          softDelete('payments', p.id);
-          totalRemoved++;
-        }
+      for (const p of orphans) {
+        removeReservationExpenses(p, orphanRefMap);
+        softDelete('payments', p.id);
+        totalRemoved++;
       }
 
       // Array-valued: more than one pending record can already share a code
@@ -2172,10 +2144,6 @@ function openCSVImport() {
       const genIndex = buildGeneratedExpenseIndex();
 
       // Upsert each row as a separate payment line item (one per type per code)
-      // Which record each line stands for (see core/airbnb-instalments.js).
-      const pairs = matchCompletedRows(
-        rows.map(row => ({ row, propertyId: findProp(row.listing)?.id })).filter(x => x.propertyId),
-        listActivePayments());
       for (const { row, propertyId, existing, duplicates } of pairs) {
         const matched = byId('properties', propertyId);
         for (const dup of duplicates) {
@@ -2555,6 +2523,32 @@ function isCompletedCsvOrphan(p, csvKeys, csvRanges) {
   const range = csvRanges.get(p.propertyId);
   if (!range || !p.date) return false;
   return p.date >= range.min && p.date <= range.max;
+}
+
+// Pairs a completed export with the stored payments: which record each line
+// updates (matchCompletedRows) and which records the file no longer has
+// (`orphans`, to be removed). A booking whose dates changed gets a new key and
+// may no longer overlap its old stay: it is moved onto its old record, not
+// removed and added again, so manual edits and linked expenses survive. Shared
+// by the preview and the import so their counts agree.
+export function planCompletedImport(rows, records, findProp) {
+  const csvKeys = completedCsvKeySet(rows);
+  const ranges = csvDateRangesByProperty(rows, findProp);
+  const pairs = matchCompletedRows(
+    rows.map(row => ({ row, propertyId: findProp(row.listing)?.id })).filter(x => x.propertyId), records);
+  const claimed = new Set(pairs.flatMap(x => [x.existing, ...x.duplicates]).filter(Boolean).map(p => p.id));
+  const orphans = new Set(records.filter(p => !claimed.has(p.id) && isCompletedCsvOrphan(p, csvKeys, ranges)));
+  const unmatched = pairs.filter(x => !x.existing && x.row.confirmationCode && rowKind(x.row) === 'reservation');
+  for (const pair of unmatched) {
+    const same = x => x.propertyId === pair.propertyId && x.row.confirmationCode === pair.row.confirmationCode;
+    const old = [...orphans].filter(p => p.status === 'paid' && p.propertyId === pair.propertyId &&
+      p.confirmationCode === pair.row.confirmationCode && recordKind(p) === 'reservation' && samePayoutSlot(p, pair.row));
+    // Only when there is no doubt which record became which line.
+    if (old.length !== 1 || unmatched.filter(same).length !== 1) continue;
+    pair.existing = old[0];
+    orphans.delete(old[0]);
+  }
+  return { pairs, orphans: [...orphans] };
 }
 
 // Builds the field set a completed-CSV row would write onto a payment, shared

@@ -148,8 +148,12 @@ export async function main() {
     if (entry.error) { failures++; if (!before?.error) newlyFailed.add(s.propertyId); }
     next[s.propertyId] = entry;
     if (entry.error) publicErrors[s.propertyId] = publicError || 'failed';
-    log(`${s.propertyId}: ${entry.error ? `FAILED — ${publicErrors[s.propertyId]}` : `${entry.blocks.length} block(s)`}`);
+    // Never bookings per property: this log is public.
+    if (entry.error) log(`${s.propertyId}: FAILED — ${publicErrors[s.propertyId]}`);
   }
+
+  const fetched = Object.values(next).filter(c => !c.error);
+  log(`${fetched.length} calendar(s) read, ${fetched.reduce((n, c) => n + c.blocks.length, 0)} block(s) in total`);
 
   // Write when bookings or errors changed, or the heartbeat is due — and on
   // every run someone asked for (the app's Refresh / automatic catch-up run,
@@ -176,11 +180,11 @@ export async function main() {
       if (!f.json) continue;
       const blocks = next[entry.id]?.blocks || [];
       const { feed, closed } = closeBookedNights(f.json, blocks);
-      if (closed) log(`${entry.id}: closed ${closed} newly booked night(s) in the feed`);
       closedTotal += closed;
       fs.writeFileSync(path.join(feedDir, file), JSON.stringify(feed, null, 2));
     }
   }
+  if (closedTotal) log(`closed ${closedTotal} newly booked night(s) in the feed`);
   output('feed_changed', closedTotal > 0 ? 'true' : 'false');
   if (closedTotal === 0 && fs.existsSync(feedDir)) fs.rmSync(feedDir, { recursive: true, force: true }); // nothing to publish
 

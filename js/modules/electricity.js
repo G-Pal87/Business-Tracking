@@ -3,7 +3,7 @@
 // with the two steps to tick off: ① reading submitted in the provider's
 // system, ② invoice checked & paid (books an Electricity expense).
 import { state, markDirty } from '../core/state.js';
-import { el, openModal, closeModal, toast, select, input, formRow, textarea, button, fmtDate } from '../core/ui.js';
+import { el, openModal, closeModal, confirmDialog, toast, select, input, formRow, textarea, button, fmtDate } from '../core/ui.js';
 import { listActive, byId, formatMoney, newId, upsert, normalizeWebsite } from '../core/data.js';
 import { CURRENCIES } from '../core/config.js';
 import { todayYmd, addDaysYmd } from '../core/dates.js';
@@ -294,7 +294,7 @@ function build() {
     const cfg = elecConfig(p);
     const desc = !cfg ? 'Not set up'
       : cfg.active === false ? 'Off'
-      : `Day ${cfg.windowFrom}–${cfg.windowTo} · every ${Number(cfg.everyMonths) > 1 ? `${cfg.everyMonths} months` : 'month'} from ${cfg.startMonth} · invoice ~${cfg.invoiceDelayDays} days after`;
+      : `Day ${cfg.windowFrom}–${cfg.windowTo}${Number(cfg.windowTo) < Number(cfg.windowFrom) ? ' (next month)' : ''} · every ${Number(cfg.everyMonths) > 1 ? `${cfg.everyMonths} months` : 'month'} from ${cfg.startMonth} · invoice ~${cfg.invoiceDelayDays} days after`;
     list.appendChild(el('div', { style: 'display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px' },
       el('div', { style: 'font-weight:600;min-width:180px' }, p.name),
       el('div', { class: cfg ? '' : 'muted', style: 'flex:1' }, desc),
@@ -321,7 +321,10 @@ function renderRow(c, today, rerender) {
   const r = el('td', {});
   if (c.reading === 'done') {
     r.appendChild(el('span', { style: 'color:var(--success)' }, `✓ ${fmtDate(rec.readingAt)}${rec.kwh != null ? ` · ${rec.kwh} kWh` : ''}`));
-    if (c.invoice !== 'done') r.appendChild(link('Undo', () => { undoReading(c); rerender(); }));
+    if (c.invoice !== 'done') r.appendChild(link('Undo', async () => {
+      if (!await confirmDialog(`Undo the submitted reading for ${p.name}, ${c.period}? The date, meter reading and note are removed.`, { danger: true, okLabel: 'Undo reading' })) return;
+      undoReading(c); rerender();
+    }));
   } else {
     r.appendChild(badge(c.reading));
     if (c.reading !== 'upcoming') r.appendChild(el('div', { style: 'margin-top:4px' }, button('Mark submitted', { variant: 'sm primary', onClick: () => openReadingModal(c, rerender) })));
@@ -332,7 +335,10 @@ function renderRow(c, today, rerender) {
   const iv = el('td', {});
   if (c.invoice === 'done') {
     iv.appendChild(el('span', { style: 'color:var(--success)' }, `✓ ${formatMoney(rec.invoiceAmount, rec.invoiceCurrency || p.currency || 'HUF', { maxFrac: 0 })} paid ${fmtDate(rec.paidAt)}`));
-    iv.appendChild(link('Undo', () => { undoInvoice(c); toast('Invoice unmarked — its expense was removed', 'info'); rerender(); }));
+    iv.appendChild(link('Undo', async () => {
+      if (!await confirmDialog(`Undo the paid invoice for ${p.name}, ${c.period}? Its Electricity expense is removed.`, { danger: true, okLabel: 'Undo invoice' })) return;
+      undoInvoice(c); toast('Invoice unmarked — its expense was removed', 'info'); rerender();
+    }));
   } else if (c.invoice === 'waiting') {
     iv.appendChild(el('span', { class: 'muted' }, 'After the reading'));
   } else {
@@ -451,7 +457,7 @@ function openSetup(p, rerender) {
   const delayI = input({ type: 'number', min: 0, max: 90, value: cfg.invoiceDelayDays });
   const activeChk = el('input', { type: 'checkbox', id: 'elecActive' });
   activeChk.checked = cfg.active !== false;
-  body.appendChild(el('div', { class: 'form-row horizontal' }, formRow('Window opens (day)', fromI), formRow('Window closes (day)', toI)));
+  body.appendChild(el('div', { class: 'form-row horizontal' }, formRow('Window opens (day)', fromI), formRow('Window closes (day)', toI, 'A day before the opening day means the next month.')));
   body.appendChild(el('div', { class: 'form-row horizontal' }, formRow('Repeats', everyS), formRow('First reading month', startI)));
   body.appendChild(formRow('Invoice arrives (days after the reading)', delayI));
   body.appendChild(el('label', { for: 'elecActive', style: 'display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-top:6px' }, activeChk, 'Track this property'));
@@ -460,7 +466,6 @@ function openSetup(p, rerender) {
     button('Save', { variant: 'primary', onClick: () => {
       const f = Math.floor(Number(fromI.value)), t = Math.floor(Number(toI.value)), d = Math.floor(Number(delayI.value));
       if (!(f >= 1 && f <= 31 && t >= 1 && t <= 31)) { toast('Window days must be between 1 and 31', 'warning'); return; }
-      if (t < f) { toast('The window can\'t close before it opens', 'warning'); return; }
       if (!/^\d{4}-\d{2}$/.test(startI.value)) { toast('Choose the first reading month', 'warning'); return; }
       if (!(d >= 0 && d <= 90)) { toast('Invoice delay must be 0–90 days', 'warning'); return; }
       upsert('properties', { ...byId('properties', p.id), electricity: {

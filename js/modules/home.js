@@ -13,7 +13,7 @@
 // included — the dashboards hold the owner / scope filters.
 import { state } from '../core/state.js';
 import { el, fmtDate } from '../core/ui.js';
-import { listActive, listActivePayments, generatePaymentSchedule, isReservationNight, isRentFlow, toEUR, formatEUR, invoiceCashDate, byId, formatMoney } from '../core/data.js';
+import { listActive, listActivePayments, generatePaymentSchedule, isReservationNight, isRentFlow, NON_RENT_PAYMENT_TYPES, toEUR, formatEUR, invoiceCashDate, byId, formatMoney } from '../core/data.js';
 import { navigate, getModules } from '../core/router.js';
 import { todayYmd, addDaysYmd, diffDaysYmd, parseYmd, daysInMonth } from '../core/dates.js';
 import { isOwnerBlockSummary } from '../core/ical.js';
@@ -298,11 +298,11 @@ function buildWeek(ev, today) {
 }
 
 // ── 3. Money ─────────────────────────────────────────────────────────────────
-function moneyData(it, today) {
+export function moneyData(it, today) {   // (exported for tests)
   const ym = today.slice(0, 7), prev = addMonthsYm(ym, -1);
   const dayN = +today.slice(8, 10);
   const prevSameDay = `${prev}-${String(Math.min(dayN, daysInMonth(+prev.slice(0, 4), +prev.slice(5, 7)))).padStart(2, '0')}`;
-  const z = () => ({ rent: 0, str: 0, inv: 0 });
+  const z = () => ({ rent: 0, str: 0, fees: 0, inv: 0 });
   const cur = z(), last = z(), lastToDate = z();
   const addTo = (k, d, v) => {
     if (d.startsWith(ym) && d <= today) cur[k] += v;
@@ -312,7 +312,8 @@ function moneyData(it, today) {
     if (p.status !== 'paid' || !p.date) continue;
     const d = p.date.slice(0, 10);
     if (!d.startsWith(ym) && !d.startsWith(prev)) continue;
-    const k = p.stream === 'short_term_rental' ? 'str' : isRentFlow(p) ? 'rent' : null;
+    // 'fees': kept deposits and termination fees — money in that isn't a month's rent.
+    const k = p.stream === 'short_term_rental' ? 'str' : isRentFlow(p) ? 'rent' : NON_RENT_PAYMENT_TYPES.has(p.type) ? 'fees' : null;
     if (k) addTo(k, d, toEUR(p.amount, p.currency, d));
   }
   let overdueInv = 0, overdueN = 0;
@@ -322,7 +323,7 @@ function moneyData(it, today) {
     const cd = invoiceCashDate(i);
     if (cd) addTo('inv', cd.slice(0, 10), invoiceNetEUR(i));
   }
-  const tot = o => o.rent + o.str + o.inv;
+  const tot = o => o.rent + o.str + o.fees + o.inv;
   return { ym, prev, cur, last, lastToDate, tot, overdueInv, overdueN,
     overdueRent: it.overdue.reduce((s, o) => s + o.eur, 0), overdueRentN: it.overdue.length };
 }
@@ -348,6 +349,7 @@ function buildMoney(m) {
   };
   line('Long-term rent', 'rent', 'reconciliation');
   line('Short-term stays', 'str', 'analytics-str');
+  line('Kept deposits & termination fees', 'fees', 'payments');
   line('Invoices paid', 'inv', 'analytics-revenue');
   if (m.overdueRent) body.appendChild(row({ title: 'Rent overdue', sub: plural(m.overdueRentN, 'property', 'properties'), right: eur0(m.overdueRent), rightTone: 'danger', onClick: () => navigate('payments'), testid: 'money-overdue-rent' }));
   if (m.overdueInv) body.appendChild(row({ title: 'Invoices overdue', sub: plural(m.overdueN, 'invoice'), right: eur0(m.overdueInv), rightTone: 'danger', onClick: () => navigate('invoices'), testid: 'money-overdue-inv' }));

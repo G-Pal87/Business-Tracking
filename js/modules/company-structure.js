@@ -1,7 +1,8 @@
 // Company Structure — people management and dividend settings
 import { state, markDirty } from '../core/state.js';
 import { el, openModal, closeModal, confirmDialog, toast, select, input, formRow, button, textarea } from '../core/ui.js';
-import { upsert, softDelete, listActive, newId, listActivePayments } from '../core/data.js';
+import { upsert, byId, softDelete, listActive, newId, listActivePayments } from '../core/data.js';
+import { changedFields, mergeById } from '../core/form-merge.js';
 import { PERSON_ROLES, DIVIDEND_METHODS } from '../core/config.js';
 import { uploadGithubBytesEncrypted, deleteGithubFile, fetchGithubFileEncrypted } from '../core/github.js';
 import { openFileSafely, base64ToBytes, prepareUploadFiles, prepTrackerForButton, storagePathWithExt, fmtFileSize } from '../core/files.js';
@@ -378,6 +379,16 @@ function openPersonForm(existing, onSave) {
   docsCard.appendChild(dropZone);
   body.appendChild(docsCard);
 
+  const readFields = () => ({
+    name: nameI.value.trim(),
+    role: roleS.value,
+    sharePercent: ['partner', 'director'].includes(roleS.value) ? (Number(shareI.value) || 0) : null,
+    phone: phoneI.value.trim(),
+    email: emailI.value.trim(),
+    active: activeChk.checked
+  });
+  const initialFields = readFields();
+
   const saveBtn = button('Save', { variant: 'primary', onClick: async () => {
     // dataset.saving: the preparation tracker must not re-enable Save mid-save.
     if (saveBtn.disabled || saveBtn.dataset.saving) return;
@@ -420,17 +431,13 @@ function openPersonForm(existing, onSave) {
       const idx = pendingDocs.indexOf(d);
       if (idx !== -1) pendingDocs[idx] = meta; // a retry doesn't re-upload it
     }
-    Object.assign(p, {
-      name: nameI.value.trim(),
-      role: roleS.value,
-      sharePercent: newShare,
-      phone: phoneI.value.trim(),
-      email: emailI.value.trim(),
-      active: activeChk.checked,
-      documents: docsToSave,
-      docFolders: pendingFolders
-    });
-    upsert('people', p);
+    const latest = isEdit ? byId('people', p.id) : null;
+    if (latest?.deletedAt) { toast('This person was removed meanwhile — nothing was saved', 'danger', 6000); return; }
+    upsert('people', latest
+      ? { ...latest, ...changedFields(initialFields, readFields()),
+          documents: mergeById(latest.documents, existing.documents, docsToSave),
+          docFolders: mergeById(latest.docFolders, existing.docFolders, pendingFolders) }
+      : { ...p, ...readFields(), documents: docsToSave, docFolders: pendingFolders });
     // Only now that the record no longer references them, delete removed files.
     const removals = pendingRemovals;
     pendingRemovals = [];

@@ -122,4 +122,16 @@
   .settings-page .btn { min-height: 40px; }
   .settings-page .card-header--toggle { min-height: 44px; }
   .settings-save-bar .btn { width: 100%; }
+  /* Long addresses, keys and links wrap instead of widening the page. */
+  .settings-page .card { min-width: 0; overflow-wrap: anywhere; }
+  .settings-page .card-collapsible-body { overflow-x: auto; }
+  /* A header button drops below the title instead of pushing past the card. */
+  .settings-page .card-header--toggle { flex-wrap: wrap; }
+  .settings-page .card-header--toggle > :first-child { flex: 1 1 180px; min-width: 0; }
+  .settings-page .input,
+  .settings-page .select { min-width: 0; max-width: 100%; }
+}
+/* #content's padding drops to 12px here — the tab strip must not reach past it. */
+@media (max-width: 380px) {
+  .settings-tabs { margin-left: -12px; margin-right: -12px; padding: 0 12px; scroll-padding: 0 12px; }
 }

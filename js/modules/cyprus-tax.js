@@ -334,7 +334,7 @@ export function getActualsForYear(year) {
   const invDate = i => i.issueDate || i.date || '';
   return {
     pays:   listActivePayments().filter(p => p.status === 'paid' && p.date >= s1 && p.date <= cutoff && isCoRec(p, coIds)),
-    invs:   listActive('invoices').filter(i => isAccruedInvoice(i) && invDate(i) >= s1 && invDate(i) <= cutoff),
+    invs:   listActive('invoices').filter(i => isAccruedInvoice(i) && invDate(i) >= s1 && invDate(i) <= cutoff && isCoRec(i, coIds)),
     exps:   listActive('expenses').filter(e => !isCapEx(e) && isDeductibleExpense(e) && e.date >= s1 && e.date <= cutoff && isCoRec(e, coIds)),
     cutoff, year,
   };

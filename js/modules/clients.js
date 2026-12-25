@@ -2,6 +2,7 @@
 import { state } from '../core/state.js';
 import { el, openModal, closeModal, confirmDialog, toast, select, input, formRow, textarea, button, fmtDate, buildMultiSelect, searchBox, matchesSearch } from '../core/ui.js';
 import { historyButton } from './activity.js';
+import { changedFields, mergeById } from '../core/form-merge.js';
 import { upsert, softDelete, listActive, newId, formatMoney, formatEUR, toEUR, byId, getPeopleOwners, getPersonName } from '../core/data.js';
 import { CURRENCIES, OWNERS, STREAMS, SERVICE_STREAMS } from '../core/config.js';
 import { navigate } from '../core/router.js';
@@ -305,8 +306,10 @@ export function openDetail(id) {
           if (!ok) return;
           // Drop the reference first, then delete the file (a failed delete
           // leaves at worst an orphan file, never a dangling reference).
-          c.documents = (c.documents || []).filter(x => x.id !== d.id);
-          upsert('clients', c);
+          // Onto the latest record: a sync may have changed it since this opened.
+          const latest = byId('clients', c.id) || c;
+          c.documents = (latest.documents || []).filter(x => x.id !== d.id);
+          upsert('clients', { ...latest, documents: c.documents });
           renderDetailDocList();
           try { await deleteGithubFile(d.path, null, 'Delete file'); }
           catch (e) { toast(`Repo cleanup failed: ${e.message}`, 'warning', 5000); }
@@ -455,6 +458,22 @@ function openForm(existing) {
   docsCard.appendChild(docListEl);
   body.appendChild(docsCard);
 
+  const readFields = () => ({
+    name: nameI.value.trim(),
+    billingCode: billingCodeI.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10),
+    email: emailI.value.trim(),
+    address: addressI.value.trim(),
+    vatNumber: vatI.value.trim(),
+    registrationNumber: regI.value.trim(),
+    currency: currencyS.value,
+    stream: streamS.value,
+    owner: ownerS.value,
+    contractStart: dateI.value,
+    notes: notesT.value.trim()
+  });
+  const initialFields = readFields();
+  const openedDocs = [...(c.documents || [])];
+
   const save = button('Save', { variant: 'primary', onClick: async () => {
     // dataset.saving (not just disabled): the file-preparation tracker
     // re-enables the button when a file finishes preparing, and must not do
@@ -476,7 +495,6 @@ function openForm(existing) {
     await prep.idle();
     if (!nameI.value.trim()) { toast('Name required', 'danger'); return; }
     if (emailI.value.trim() && !emailI.checkValidity()) { toast('Enter a valid email address', 'danger'); return; }
-    const clientName = nameI.value.trim();
 
     // Upload any pending new files to the repo; keep only metadata in db.json.
     // Path uses the client's and document's own stable, already-opaque IDs
@@ -508,21 +526,11 @@ function openForm(existing) {
       }
     }
 
-    Object.assign(c, {
-      name: clientName,
-      billingCode: billingCodeI.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10),
-      email: emailI.value.trim(),
-      address: addressI.value.trim(),
-      vatNumber: vatI.value.trim(),
-      registrationNumber: regI.value.trim(),
-      currency: currencyS.value,
-      stream: streamS.value,
-      owner: ownerS.value,
-      contractStart: dateI.value,
-      notes: notesT.value.trim(),
-      documents: docsToSave
-    });
-    upsert('clients', c);
+    const latest = existing ? byId('clients', c.id) : null;
+    if (latest?.deletedAt) { toast('This client was deleted meanwhile — nothing was saved', 'danger', 6000); return; }
+    upsert('clients', latest
+      ? { ...latest, ...changedFields(initialFields, readFields()), documents: mergeById(latest.documents, openedDocs, docsToSave) }
+      : { ...c, ...readFields(), documents: docsToSave });
 
     // Only now — every upload succeeded and the record no longer references
     // them — delete the files the user removed in this session (see

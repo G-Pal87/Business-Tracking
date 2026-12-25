@@ -887,3 +887,6 @@ input[type="range"]::-webkit-slider-thumb:hover { transform: scale(1.2); }
   .flex.gap-8.mb-16:not(.af-bar):has(> div > .ms-menu) { margin-left: -12px; margin-right: -12px; padding-left: 12px; padding-right: 12px; }
   .kpi-value { font-size: 1.05rem; }
 }
+
+/* A chart not drawn yet keeps the canvas default of 300px; never let it widen the page. */
+.card canvas { max-width: 100%; }

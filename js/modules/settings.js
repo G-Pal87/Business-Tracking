@@ -10,7 +10,7 @@ import { navigate } from '../core/router.js';
 import { loadLib } from '../core/libs.js';
 import { redactForDebug } from '../core/redact.js';
 import { downloadBytes, fmtFileSize, MAX_UPLOAD_BYTES, storagePathWithExt } from '../core/files.js';
-import { patchSettings, upsert, softDelete, listActive, byId, newId, formatMoney, listDeletedRecords, restoreRecord, permanentlyDeleteRecord, restoreRecords, permanentlyDeleteRecords, purgeDeletedRecords, reapplyRuleToAllPayments, runAllReservationExpenseRules, formatRuleConflictWarning, activityLogEnabled, setActivityLogEnabled, clearActivityLog, ACTIVITY_COLLECTION } from '../core/data.js';
+import { patchSettings, upsert, softDelete, listActive, byId, newId, formatMoney, listDeletedRecords, restoreRecord, permanentlyDeleteRecord, restoreRecords, permanentlyDeleteRecords, purgeDeletedRecords, reapplyRuleToAllPayments, previewRuleApplication, runAllReservationExpenseRules, formatRuleConflictWarning, activityLogEnabled, setActivityLogEnabled, clearActivityLog, ACTIVITY_COLLECTION } from '../core/data.js';
 import { setDb } from '../core/state.js';
 import { CURRENCIES, SERVICE_UNITS, STREAMS, SERVICE_STREAMS, EXPENSE_CATEGORIES, AIRBNB_TAX_PCT, AIRBNB_CLEANING_FEE } from '../core/config.js';
 import { strategySettings, STRATEGY_LABEL, DEFAULTS as STRATEGY_DEFAULTS } from '../core/pricing-strategy.js';
@@ -1732,15 +1732,18 @@ function buildBusinessCard() {
   tplWrap.appendChild(tplDesc);
   body.appendChild(formRow('Invoice PDF Template', tplWrap, 'Applied to all generated PDFs (does not affect already-uploaded files)'));
 
-  const save = button('Save', { variant: 'primary', onClick: () => {
+  const save = button('Save', { variant: 'primary', onClick: async () => {
     const iban  = ibanI.value.trim().replace(/\s/g, '').toUpperCase();
     const bic   = bicI.value.trim().toUpperCase();
     const swift = swiftI.value.trim().toUpperCase();
     const reg   = regI.value.trim();
     const BIC_RE = /^[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}([A-Z0-9]{3})?$/;
-    if (iban  && !/^[A-Z]{2}\d{2}[A-Z0-9]{1,30}$/.test(iban))  { toast('IBAN format looks incorrect', 'warning'); }
-    if (bic   && !BIC_RE.test(bic))   { toast('BIC must be 8 or 11 characters (e.g. OTPVHUHB)', 'warning'); }
-    if (swift && !BIC_RE.test(swift)) { toast('SWIFT must be 8 or 11 characters (e.g. OTPVHUHBXXX)', 'warning'); }
+    // These are printed on invoices, so a doubtful one is only saved on purpose.
+    const problems = [];
+    if (iban  && !/^[A-Z]{2}\d{2}[A-Z0-9]{1,30}$/.test(iban))  problems.push('IBAN format looks incorrect.');
+    if (bic   && !BIC_RE.test(bic))   problems.push('BIC must be 8 or 11 characters (e.g. OTPVHUHB).');
+    if (swift && !BIC_RE.test(swift)) problems.push('SWIFT must be 8 or 11 characters (e.g. OTPVHUHBXXX).');
+    if (problems.length && !(await confirmDialog(`${problems.join(' ')} Save anyway?`, { okLabel: 'Save anyway' }))) return;
     if (reg   && !/^[A-Z0-9][A-Z0-9 \-\.]{3,}$/i.test(reg)) { toast('Company registration number looks incorrect', 'warning'); }
     state.db.settings.business = {
       ...b,
@@ -2237,7 +2240,7 @@ function openReservationExpenseRuleForm(existing, onSave) {
   body.appendChild(formRow('Description', descI));
   body.appendChild(formRow('Enabled', el('label', { style: 'display:flex;align-items:center;gap:8px;cursor:pointer' }, enabledChk, el('span', {}, 'Active'))));
 
-  const saveBtn = button('Save', { variant: 'primary', onClick: () => {
+  const saveBtn = button('Save', { variant: 'primary', onClick: async () => {
     if (!nameI.value.trim()) { toast('Rule name is required', 'danger'); return; }
     if (srcS.value === 'inventory' && !invItemS.value) { toast('Select an inventory item', 'danger'); return; }
     Object.assign(rule, {
@@ -2256,8 +2259,19 @@ function openReservationExpenseRuleForm(existing, onSave) {
     upsert('reservationExpenseRules', rule);
     toast('Rule saved', 'success');
     closeModal();
-    // Retroactively apply to existing payments (non-inventory sources only —
-    // see reapplyRuleToAllPayments for why inventory needs an explicit "Run")
+    onSave?.();
+    // Past bookings are only touched if the user says so (inventory rules are
+    // never applied from here — see reapplyRuleToAllPayments).
+    const { added, changed } = previewRuleApplication(rule);
+    if (!added && !changed) return;
+    await new Promise(r => setTimeout(r, 250)); // let the form finish closing
+    const parts = [];
+    if (added) parts.push(`add ${added} expense${added === 1 ? '' : 's'}`);
+    if (changed) parts.push(`change ${changed} existing expense${changed === 1 ? '' : 's'}`);
+    const ok = await confirmDialog(
+      `The rule is saved. Apply it to past bookings too? This would ${parts.join(' and ')}.\n\nCancel leaves past bookings as they are for now; "Run" on the rule, or importing those bookings again, still applies it.`,
+      { title: 'Apply to past bookings?', okLabel: 'Apply' });
+    if (!ok) return;
     const { conflicts } = reapplyRuleToAllPayments(rule);
     const warning = formatRuleConflictWarning(conflicts);
     if (warning) toast(warning, 'warning', 8000);
@@ -4586,6 +4600,75 @@ async function runCleanupDebugFolder(btn, statusEl) {
   }
 }
 
+// Turns a snapshot into data that actually REPLACES the current state once
+// it goes through the normal sync merge. A plain setDb(snapshot) did not:
+// mergeDb kept the newer remote version of every record edited since the
+// snapshot (last-writer-wins by updatedAt), deleted records added since
+// it, and tombstones kept anything purged since it gone — a silent partial
+// restore while the UI said "replaced".
+//   - every snapshot record is re-stamped (updatedAt/restoredAt = now) so it
+//     wins the merge everywhere, including over a tombstone (isTombstoned
+//     honours restoredAt);
+//   - records that exist now but not in the snapshot are soft-deleted
+//     (Trash, restorable) rather than dropped, so a restore of the wrong
+//     file is recoverable and other devices can't resurrect them;
+//   - the current users and passwords are kept unless `restoreUsers` is set
+//     (an old backup would otherwise bring back removed people and old
+//     passwords). With no current users, or if asked, the snapshot's are
+//     used, unless it has none (that used to empty the user list and drop
+//     everyone into first-run setup);
+//   - the GitHub token is never written into the data.
+export function buildRestoredDb(importedData, { restoreUsers = false } = {}) {
+  const now = Date.now();
+  const actor = state.session?.username || 'system';
+  const restoredDb = structuredClone(importedData);
+  delete restoredDb._syncedAt;
+  delete restoredDb._hasLocalChanges;
+  delete restoredDb._staleFetch;
+  // A snapshot carries the (older) revision it was taken at. A restore is
+  // the one deliberate way to go back in time, so it is numbered ABOVE
+  // everything seen (github.js rollback guard); the push renumbers it the
+  // same way in any case.
+  restoredDb._rev = nextDbRev();
+  if (restoredDb.appConfig?.github?.token) delete restoredDb.appConfig.github.token;
+  const keepUsers = (state.db.users || []).length > 0 &&
+    (!restoreUsers || !Array.isArray(restoredDb.users) || restoredDb.users.length === 0);
+  // Kept users are not re-stamped below: the sync merges them as usual.
+  if (keepUsers) restoredDb.users = structuredClone(state.db.users);
+  for (const [col, arr] of Object.entries(restoredDb)) {
+    if (!Array.isArray(arr) || (col === 'users' && keepUsers)) continue;
+    restoredDb[col] = arr.filter(x => x && typeof x === 'object' && x.id);
+    for (const item of restoredDb[col]) {
+      item.updatedAt = now;
+      item.updatedBy = actor;
+      item.restoredAt = now;
+    }
+  }
+  for (const [col, arr] of Object.entries(state.db)) {
+    if (!Array.isArray(arr) || col.startsWith('_')) continue;
+    if (!Array.isArray(restoredDb[col])) restoredDb[col] = [];
+    const ids = new Set(restoredDb[col].map(x => x.id));
+    for (const item of arr) {
+      if (!item?.id || ids.has(item.id)) continue;
+      const copy = structuredClone(item);
+      if (!copy.deletedAt) { copy.deletedAt = now; copy.deletedBy = actor; }
+      copy.updatedAt = now;
+      copy.updatedBy = actor;
+      restoredDb[col].push(copy);
+    }
+  }
+  // Keep sync metadata continuous with this device's state: tombstones are
+  // unioned (restoredAt lets restored ids through), and every plain field
+  // (settings…) is marked as changed now so the restore wins it.
+  restoredDb._tombstones = { ...(state.db._tombstones || {}), ...(importedData._tombstones || {}) };
+  restoredDb._mtimes = { ...(state.db._mtimes || {}) };
+  for (const [k, v] of Object.entries(restoredDb)) {
+    if (!k.startsWith('_') && !Array.isArray(v)) restoredDb._mtimes[k] = now;
+  }
+  if (state.db._syncedAt) restoredDb._syncedAt = state.db._syncedAt;
+  return restoredDb;
+}
+
 function buildDangerCard() {
   const EXPORT_VERSION = 2;
   const SCHEMA_VERSION = 1;
@@ -4648,71 +4731,6 @@ function buildDangerCard() {
   const statusEl = el('div', { style: 'font-size:12px;margin-top:8px' });
 
   // ── Shared import logic ──────────────────────────────────────────────────────
-
-  // Turns a snapshot into data that actually REPLACES the current state once
-  // it goes through the normal sync merge. A plain setDb(snapshot) did not:
-  // mergeDb kept the newer remote version of every record edited since the
-  // snapshot (last-writer-wins by updatedAt), deleted records added since
-  // it, and tombstones kept anything purged since it gone — a silent partial
-  // restore while the UI said "replaced".
-  //   - every snapshot record is re-stamped (updatedAt/restoredAt = now) so it
-  //     wins the merge everywhere, including over a tombstone (isTombstoned
-  //     honours restoredAt);
-  //   - records that exist now but not in the snapshot are soft-deleted
-  //     (Trash, restorable) rather than dropped, so a restore of the wrong
-  //     file is recoverable and other devices can't resurrect them;
-  //   - users are kept if the snapshot has none (restoring such a file used
-  //     to empty the user list and drop everyone into first-run setup);
-  //   - the GitHub token is never written into the data.
-  function buildRestoredDb(importedData) {
-    const now = Date.now();
-    const actor = state.session?.username || 'system';
-    const restoredDb = structuredClone(importedData);
-    delete restoredDb._syncedAt;
-    delete restoredDb._hasLocalChanges;
-    delete restoredDb._staleFetch;
-    // A snapshot carries the (older) revision it was taken at. A restore is
-    // the one deliberate way to go back in time, so it is numbered ABOVE
-    // everything seen (github.js rollback guard); the push renumbers it the
-    // same way in any case.
-    restoredDb._rev = nextDbRev();
-    if (restoredDb.appConfig?.github?.token) delete restoredDb.appConfig.github.token;
-    if (!Array.isArray(restoredDb.users) || restoredDb.users.length === 0) {
-      restoredDb.users = structuredClone(state.db.users || []);
-    }
-    for (const [col, arr] of Object.entries(restoredDb)) {
-      if (!Array.isArray(arr)) continue;
-      restoredDb[col] = arr.filter(x => x && typeof x === 'object' && x.id);
-      for (const item of restoredDb[col]) {
-        item.updatedAt = now;
-        item.updatedBy = actor;
-        item.restoredAt = now;
-      }
-    }
-    for (const [col, arr] of Object.entries(state.db)) {
-      if (!Array.isArray(arr) || col.startsWith('_')) continue;
-      if (!Array.isArray(restoredDb[col])) restoredDb[col] = [];
-      const ids = new Set(restoredDb[col].map(x => x.id));
-      for (const item of arr) {
-        if (!item?.id || ids.has(item.id)) continue;
-        const copy = structuredClone(item);
-        if (!copy.deletedAt) { copy.deletedAt = now; copy.deletedBy = actor; }
-        copy.updatedAt = now;
-        copy.updatedBy = actor;
-        restoredDb[col].push(copy);
-      }
-    }
-    // Keep sync metadata continuous with this device's state: tombstones are
-    // unioned (restoredAt lets restored ids through), and every plain field
-    // (settings…) is marked as changed now so the restore wins it.
-    restoredDb._tombstones = { ...(state.db._tombstones || {}), ...(importedData._tombstones || {}) };
-    restoredDb._mtimes = { ...(state.db._mtimes || {}) };
-    for (const [k, v] of Object.entries(restoredDb)) {
-      if (!k.startsWith('_') && !Array.isArray(v)) restoredDb._mtimes[k] = now;
-    }
-    if (state.db._syncedAt) restoredDb._syncedAt = state.db._syncedAt;
-    return restoredDb;
-  }
 
   async function processImport(raw) {
     // Defense-in-depth: the "Import JSON" file picker below calls this
@@ -4795,8 +4813,12 @@ function buildDangerCard() {
       grid.appendChild(el('div', { style: 'color:var(--text-muted);grid-column:1/-1' }, 'No data collections found in this file.'));
     }
     bodyEl.appendChild(grid);
+    const restoreUsersChk = el('input', { type: 'checkbox' });
+    bodyEl.appendChild(el('label', { style: 'display:flex;gap:8px;align-items:flex-start;font-size:12px;margin-bottom:12px;cursor:pointer' },
+      restoreUsersChk,
+      el('span', {}, 'Also restore users and passwords from this file. Leave unticked to keep who can sign in now. Ticking it can bring back removed users and old passwords.')));
     bodyEl.appendChild(el('div', { style: 'padding:8px;background:var(--danger-bg,#f8d7da);border-radius:4px;font-size:12px;color:var(--danger,#dc3545)' },
-      'This will replace ALL current app data with the snapshot. Records that exist now but are not in the snapshot are moved to Trash (restorable from Settings → Trash for 5 days). Your current state will also be downloaded as an automatic backup before the restore proceeds.'
+      'This will replace ALL current app data with the snapshot (users and passwords only if ticked above). Records that exist now but are not in the snapshot are moved to Trash (restorable from Settings → Trash for 5 days). Your current state will also be downloaded as an automatic backup before the restore proceeds.'
     ));
 
     const confirmed = await new Promise(resolve => {
@@ -4812,7 +4834,7 @@ function buildDangerCard() {
 
     doExport(`bt-pre-import-backup-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}.json`);
 
-    const restoredDb = buildRestoredDb(importedData);
+    const restoredDb = buildRestoredDb(importedData, { restoreUsers: restoreUsersChk.checked });
 
     // The next push may go over a db.json the rollback guard refuses (e.g.
     // someone put an old copy there — exactly when a restore is needed).
@@ -4832,7 +4854,7 @@ function buildDangerCard() {
 
   const exportBtn = button('Export JSON', { onClick: () => {
     doExport(`bt-snapshot-${new Date().toISOString().slice(0, 10)}.json`);
-    statusEl.textContent = `Full snapshot exported at ${new Date().toLocaleTimeString()}.`;
+    statusEl.textContent = `Full snapshot exported at ${new Date().toLocaleTimeString()}. The file is not encrypted: keep it private.`;
     statusEl.style.color = 'var(--success,#198754)';
   }});
 
@@ -5075,6 +5097,8 @@ function buildDangerCard() {
   // ── Button row ───────────────────────────────────────────────────────────────
 
   body.appendChild(el('div', { class: 'flex gap-8', style: 'flex-wrap:wrap' }, exportBtn, importBtn, backupNowBtn, restoreBackupBtn, importInput));
+  body.appendChild(el('div', { style: 'font-size:12px;margin-top:8px;color:var(--warning, #b45309)' },
+    '⚠ Export JSON saves a file that is NOT encrypted. Anyone who opens it can read all your data, including the stored password codes (hashes). The safety copy downloaded before a restore is the same kind of file. Keep these files somewhere private and delete them when you no longer need them.'));
   body.appendChild(statusEl);
   return card;
 }

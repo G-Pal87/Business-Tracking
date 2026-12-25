@@ -483,8 +483,13 @@ export function buildComparisonLine(curRange, cmpRange) {
     return `${d1.toLocaleDateString('en-GB', sameY ? short : full)} – ${d2.toLocaleDateString('en-GB', full)}`;
   };
   const curStr = `${fmtR(curRange)}${curRange.isIncomplete ? ' (in progress)' : ''}`;
+  // A period still in progress may be compared with a shorter one (up to the
+  // same date a year earlier) — say so, or it reads as a mistake.
+  const partPast = cmpRange && curRange.end > todayYmd() && cmpRange.end === addYrs(todayYmd(), -1)
+    ? ' (only up to the same date as today; this period also includes anything already dated after today)'
+    : '';
   const text   = cmpRange
-    ? `Comparing ${curStr} against ${fmtR(cmpRange)}`
+    ? `Comparing ${curStr} against ${fmtR(cmpRange)}${partPast}`
     : `Showing ${curStr}`;
   return el('div', { style: 'font-size:12px;color:var(--text-muted);margin-bottom:12px;font-style:italic' }, text);
 }

@@ -138,16 +138,9 @@ async function boot() {
           toast(`Setup link ignored: ${invalid}`, 'danger', 10000);
         }
         const linkToken = p.get('token') || '';
-        const differs = !!state.github.owner && (
-          state.github.owner !== linkCfg.owner || state.github.repo !== linkCfg.repo ||
-          (linkToken && state.github.token && linkToken !== state.github.token));
-        const where = `${linkCfg.owner}/${linkCfg.repo}${linkCfg.branch !== 'main' ? ` (branch ${linkCfg.branch})` : ''}`;
-        const ask = !invalid && p.get('owner') && (differs || !!linkToken);
-        const accepted = !invalid && (!ask || await confirmDialog(
-          differs
-            ? `This link changes where this browser saves data: ${where} instead of ${state.github.owner}/${state.github.repo}${linkToken ? ', with a different GitHub token' : ''}. Only continue if you trust whoever sent it.`
-            : `This link sets this browser up to save data to ${where}${linkToken ? ' and stores the GitHub token it contains' : ''}. Only continue if you trust whoever sent it.`,
-          { title: 'Apply setup link?', danger: differs, okLabel: 'Apply link' }));
+        const prompt = github.setupLinkPrompt(linkCfg, linkToken);
+        const accepted = !invalid && (!(p.get('owner') && prompt.ask) || await confirmDialog(prompt.message,
+          { title: 'Apply setup link?', danger: prompt.differs, okLabel: 'Apply link' }));
         if (p.get('owner') && accepted) {
           // Setup link is the authoritative source
           // Save so subsequent loads don't need the link again. The token is
@@ -353,6 +346,9 @@ async function boot() {
   buildUserFooter();
 
   router.init(document.getElementById('content'));
+  // Checked on a timer: setting up the key in Settings announces no event.
+  showUnsavedDeviceBanner();
+  setInterval(showUnsavedDeviceBanner, 1000);
   const firstRenderAt = Date.now();
   // The subscribe() 'data-loaded' hook below is registered after this point,
   // so it can't catch the setDb() calls made so far — refresh explicitly now
@@ -862,6 +858,24 @@ async function boot() {
       }
     })();
   }
+}
+
+// Banner above the page while this device keeps nothing across a reload.
+function showUnsavedDeviceBanner() {
+  const text = github.unsavedDeviceWarning();
+  let banner = document.getElementById('unsaved-device-banner');
+  if (!text) { banner?.remove(); return; }
+  if (!banner) {
+    const content = document.getElementById('content');
+    if (!content) return;
+    banner = document.createElement('div');
+    banner.id = 'unsaved-device-banner';
+    banner.className = 'setup-banner';
+    banner.setAttribute('role', 'alert');
+    banner.style.cssText = 'margin:12px 16px 0;border-color:var(--warning, #d97706);font-size:13px;font-weight:600';
+    content.parentNode.insertBefore(banner, content);
+  }
+  if (banner.textContent !== text) banner.textContent = text;
 }
 
 // Top-level copy of a db whose collection arrays are copies too (records are
