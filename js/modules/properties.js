@@ -633,15 +633,10 @@ export function openDetail(id, preStats) {
     if (payCount) refs.push(`${payCount} payment(s)`);
     if (tenCount) refs.push(`${tenCount} tenant(s)`);
     if (refs.length) { toast(`Cannot delete — linked records exist: ${refs.join(', ')}.`, 'danger', 5000); return; }
-    const ok = await confirmDialog(`Delete property "${p.name}"?`, { danger: true, okLabel: 'Delete' });
+    const ok = await confirmDialog(`Delete property "${p.name}"? It goes to Trash (Settings), and its documents are kept so it can be restored.`, { danger: true, okLabel: 'Delete' });
     if (!ok) return;
-    // Best-effort cleanup of GitHub-hosted documents — one failed deletion
-    // shouldn't block the others or the record's own soft-delete.
-    for (const d of (p.documents || [])) {
-      if (!d.path) continue;
-      try { await deleteGithubFile(d.path, null, 'Delete file'); }
-      catch (e) { console.warn(`[Property delete] could not remove document ${d.path}:`, e); }
-    }
+    // Soft delete only: a restored property still needs its GitHub-hosted
+    // documents. They are removed when it is permanently deleted from Trash.
     softDelete('properties', p.id);
     toast('Property deleted', 'success');
     closeModal();

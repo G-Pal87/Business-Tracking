@@ -3672,6 +3672,14 @@ function fillDocRepoBody(body, { rootFolder, collection, entityLabel, checkBtnLa
     const discrepancies = [];
     const matchedPaths  = new Set();
 
+    // Files of records in Trash are not orphans: restoring needs them.
+    for (const entity of (state.db[collection] || [])) {
+      if (!entity.deletedAt) continue;
+      for (const doc of (entity.documents || [])) {
+        if (doc.path) matchedPaths.add(doc.path.toLowerCase());
+      }
+    }
+
     for (const { doc, entity } of allDocs) {
       const pathLow = doc.path.toLowerCase();
       if (repoByPath.has(pathLow)) {
