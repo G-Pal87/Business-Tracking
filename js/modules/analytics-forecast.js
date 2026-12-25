@@ -94,6 +94,9 @@ function fmtVar(actual, forecast) {
   return (v >= 0 ? '+' : '') + formatEUR(v);
 }
 
+// Income but nothing forecast: there is no variance to show, not a zero one.
+const noForecast = r => !r.fcRevCmp && !r.actRevCmp && r.actRev !== 0;
+
 // ── Like-for-like forecast proration ──────────────────────────────────────────
 // Fraction (0–1) of calendar month `mk` that has actually elapsed inside the
 // selected range: the days of the month within [range.start, min(range.end,
@@ -323,6 +326,7 @@ function buildFcMaps(startY, endY, propFcRevenue = makePropFcRevenue()) {
   const fcMonthlyExp     = new Map();
   const fcMonthlyPropRev = new Map();
   const fcMonthlyPropExp = new Map();
+  const fcSvcKeys        = new Set(); // "stream|YYYY-MM" with a service revenue forecast
   const allFcs = listActive('forecasts');
   const fcByEntityYear = new Map(allFcs.map(fc => [fc.entityId + ':' + fc.year, fc]));
 
@@ -382,13 +386,16 @@ function buildFcMaps(startY, endY, propFcRevenue = makePropFcRevenue()) {
       Object.entries(fc.months || {}).forEach(([mk, md]) => {
         const entries = Array.isArray(md.entries) ? md.entries : [];
         const rev = (entries.length > 0 ? sumForecastEntries(entries) : Number(md.revenue) || 0) * svcW();
-        if (rev > 0) fcMonthlyRev.set(mk, (fcMonthlyRev.get(mk) || 0) + rev);
+        if (rev > 0) {
+          fcMonthlyRev.set(mk, (fcMonthlyRev.get(mk) || 0) + rev);
+          fcSvcKeys.add(fc.entityId + '|' + mk);
+        }
         const exp = (Number(md.expenses) || 0) * svcW();
         if (exp > 0) fcMonthlyExp.set(mk, (fcMonthlyExp.get(mk) || 0) + exp);
       });
     });
   }
-  return { fcMonthlyRev, fcPropMonthlyRev, fcMonthlyExp, fcMonthlyPropRev, fcMonthlyPropExp };
+  return { fcMonthlyRev, fcPropMonthlyRev, fcMonthlyExp, fcMonthlyPropRev, fcMonthlyPropExp, fcSvcKeys };
 }
 
 // ── Core data calculation ─────────────────────────────────────────────────────
@@ -421,7 +428,7 @@ function calculateDashboardData(range) {
   const startY = parseInt(range.start.slice(0, 4));
   const endY   = parseInt(range.end.slice(0, 4));
   const propFcRevenue = makePropFcRevenue(); // shared with the breakdowns below
-  const { fcMonthlyRev, fcPropMonthlyRev, fcMonthlyExp, fcMonthlyPropRev, fcMonthlyPropExp } = buildFcMaps(startY, endY, propFcRevenue);
+  const { fcMonthlyRev, fcPropMonthlyRev, fcMonthlyExp, fcMonthlyPropRev, fcMonthlyPropExp, fcSvcKeys } = buildFcMaps(startY, endY, propFcRevenue);
 
   const todayStr = todayYmd();
   months.forEach(m => { m.elapsedFrac = monthElapsedFrac(m.key, range, todayStr); });
@@ -437,8 +444,18 @@ function calculateDashboardData(range) {
   // Variance is like-for-like: actuals vs the forecast for the part of the
   // period that has elapsed (see monthElapsedFrac) — identical to the full
   // forecast for a completed period.
-  const variance    = actualRev - forecastRevToDate;
-  const variancePct = safeVariancePct(actualRev, forecastRevToDate);
+  // It also compares only income that has a forecast: money from a property or
+  // service with none that month would otherwise hide a shortfall elsewhere.
+  const hasForecast = (r, date) => {
+    const mk = (date || '').slice(0, 7);
+    return (!!r.propertyId && fcPropMonthlyRev.has(mk + '_' + r.propertyId))
+      || fcSvcKeys.has((resolveStream(r) || 'other') + '|' + mk);
+  };
+  const cmpPayments = actPayments.filter(p => hasForecast(p, p.date));
+  const cmpInvoices = actInvoices.filter(i => hasForecast(i, i.issueDate));
+  const actualRevCmp = sumPaymentsEUR(cmpPayments) + sumInvoicesEUR(cmpInvoices);
+  const variance    = actualRevCmp - forecastRevToDate;
+  const variancePct = safeVariancePct(actualRevCmp, forecastRevToDate);
 
   // Pending pipeline — confirmed but not-yet-collected revenue across all
   // streams: STR (Airbnb reservations awaiting payout), LTR (unpaid months on
@@ -501,6 +518,8 @@ function calculateDashboardData(range) {
   const paysByMk  = groupByMonthKey(actPayments, p => p.date);
   const invsByMk  = groupByMonthKey(actInvoices, i => i.issueDate);
   const expsByMk  = groupByMonthKey(actOpExpenses, e => e.date);
+  const cmpPaysByMk = groupByMonthKey(cmpPayments, p => p.date);
+  const cmpInvsByMk = groupByMonthKey(cmpInvoices, i => i.issueDate);
   const capexByMk = groupByMonthKey(actCapExpenses, e => e.date);
 
   const monthlyBreakdown = months.map(m => {
@@ -510,6 +529,7 @@ function calculateDashboardData(range) {
     const mExps = expsByMk.get(mk) || [];
     const mActRev = sumPaymentsEUR(mPays) + sumInvoicesEUR(mInvs);
     const mActExp = sumExpensesEUR(mExps);
+    const mActRevCmp = sumPaymentsEUR(cmpPaysByMk.get(mk) || []) + sumInvoicesEUR(cmpInvsByMk.get(mk) || []);
     const mFcRev  = fcMonthlyRev.get(mk) || 0;
     const mFcExp  = fcMonthlyExp.get(mk) || 0;
     const mFcRevCmp = mFcRev * m.elapsedFrac; // like-for-like share for variance
@@ -524,7 +544,8 @@ function calculateDashboardData(range) {
     return {
       label: m.label, key: mk,
       fcRev: mFcRev, actRev: mActRev, fcRevCmp: mFcRevCmp, elapsedFrac: m.elapsedFrac,
-      variance: mActRev - mFcRevCmp, variancePct: safeVariancePct(mActRev, mFcRevCmp),
+      actRevCmp: mActRevCmp,
+      variance: mActRevCmp - mFcRevCmp, variancePct: safeVariancePct(mActRevCmp, mFcRevCmp),
       fcExp: mFcExp, actExp: mActExp,
       fcNet: mFcRev - mFcExp, actNet: mActRev - mActExp,
       actPropRev: mActPropRev, actPropExp: mActPropExp,
@@ -540,16 +561,16 @@ function calculateDashboardData(range) {
   const mapeValidMonths = monthlyBreakdown.filter(m => m.fcRev > 0 && m.elapsedFrac >= 1);
   let mape = null;
   if (mapeValidMonths.length > 0) {
-    const sumAbsPct = mapeValidMonths.reduce((s, m) => s + Math.abs(m.actRev - m.fcRev) / m.fcRev, 0);
+    const sumAbsPct = mapeValidMonths.reduce((s, m) => s + Math.abs(m.actRevCmp - m.fcRev) / m.fcRev, 0);
     mape = (sumAbsPct / mapeValidMonths.length) * 100;
   }
 
-  const streamBreakdown   = computeStreamBreakdown(actPayments, actInvoices, months, propFcRevenue);
-  const propertyBreakdown = computePropertyBreakdown(actPayments, months, combinedPropPending, propFcRevenue);
+  const streamBreakdown   = computeStreamBreakdown(actPayments, actInvoices, months, propFcRevenue, hasForecast);
+  const propertyBreakdown = computePropertyBreakdown(actPayments, months, combinedPropPending, propFcRevenue, hasForecast);
   const blendedRoi        = computeBlendedRoi(monthlyBreakdown, actPayments, fcPropMonthlyRev);
 
   return {
-    actualRev, actualExp, actualCapEx, actualNet,
+    actualRev, actualRevCmp, actualExp, actualCapEx, actualNet,
     forecastRev, forecastExp, forecastNet, forecastRevToDate, forecastExpToDate,
     variance, variancePct,
     pendingPipeline, pendingReservations, allPendingReservations,
@@ -658,15 +679,20 @@ function computeBlendedRoi(monthlyBreakdown, actPayments, fcPropMonthlyRev) {
   return { blendedRev, blendedExp, blendedNet, totalInvested, roi, monthSource, propBreakdown };
 }
 
-function computeStreamBreakdown(actPayments, actInvoices, months, propFcRevenue = makePropFcRevenue()) {
+function computeStreamBreakdown(actPayments, actInvoices, months, propFcRevenue = makePropFcRevenue(), hasForecast = () => true) {
   const actByStream = new Map();
+  const actCmpByStream = new Map(); // only income that has a forecast
+  const addCmp = (s, v) => actCmpByStream.set(s, (actCmpByStream.get(s) || 0) + v);
   actPayments.forEach(p => {
     const s = resolveStream(p) || 'other';
     actByStream.set(s, (actByStream.get(s) || 0) + toEUR(p.amount, p.currency, p.date));
+    if (hasForecast(p, p.date)) addCmp(s, toEUR(p.amount, p.currency, p.date));
   });
   actInvoices.forEach(i => {
     const s = resolveStream(i) || 'other';
-    actByStream.set(s, (actByStream.get(s) || 0) + toEUR((i.subtotal ?? i.total) || i.amount, i.currency, i.issueDate || i.date));
+    const eur = toEUR((i.subtotal ?? i.total) || i.amount, i.currency, i.issueDate || i.date);
+    actByStream.set(s, (actByStream.get(s) || 0) + eur);
+    if (hasForecast(i, i.issueDate)) addCmp(s, eur);
   });
 
   const fcByEntityYear = new Map(listActive('forecasts').map(fc => [fc.entityId + ':' + fc.year, fc]));
@@ -714,15 +740,18 @@ function computeStreamBreakdown(actPayments, actInvoices, months, propFcRevenue 
     const act = actByStream.get(s) || 0;
     const fc  = fcByStream.get(s)  || 0;
     const fcCmp = fcCmpByStream.get(s) || 0;
-    return { key: s, label: STREAMS[s]?.label || s, actRev: act, fcRev: fc, fcRevCmp: fcCmp, variance: act - fcCmp, variancePct: safeVariancePct(act, fcCmp) };
+    const actCmp = actCmpByStream.get(s) || 0;
+    return { key: s, label: STREAMS[s]?.label || s, actRev: act, actRevCmp: actCmp, fcRev: fc, fcRevCmp: fcCmp, variance: actCmp - fcCmp, variancePct: safeVariancePct(actCmp, fcCmp) };
   }).sort((a, b) => b.actRev - a.actRev);
 }
 
-function computePropertyBreakdown(actPayments, months, pendingItems, propFcRevenue = makePropFcRevenue()) {
+function computePropertyBreakdown(actPayments, months, pendingItems, propFcRevenue = makePropFcRevenue(), hasForecast = () => true) {
   const actByProp = new Map();
+  const actCmpByProp = new Map(); // only income that has a forecast
   actPayments.forEach(p => {
     if (!p.propertyId) return;
     actByProp.set(p.propertyId, (actByProp.get(p.propertyId) || 0) + toEUR(p.amount, p.currency, p.date));
+    if (hasForecast(p, p.date)) actCmpByProp.set(p.propertyId, (actCmpByProp.get(p.propertyId) || 0) + toEUR(p.amount, p.currency, p.date));
   });
 
   const fcByEntityYear = new Map(
@@ -760,7 +789,8 @@ function computePropertyBreakdown(actPayments, months, pendingItems, propFcReven
     const fc   = fcByProp.get(propId)      || 0;
     const pend = pendingByProp.get(propId) || 0;
     const fcCmp = fcCmpByProp.get(propId) || 0;
-    return { propId, label: prop?.name || propId, actRev: act, fcRev: fc, fcRevCmp: fcCmp, variance: act - fcCmp, variancePct: safeVariancePct(act, fcCmp), pending: pend };
+    const actCmp = actCmpByProp.get(propId) || 0;
+    return { propId, label: prop?.name || propId, actRev: act, actRevCmp: actCmp, fcRev: fc, fcRevCmp: fcCmp, variance: actCmp - fcCmp, variancePct: safeVariancePct(actCmp, fcCmp), pending: pend };
   }).sort((a, b) => b.actRev - a.actRev);
 }
 
@@ -826,17 +856,18 @@ const FC_VAR_COLS = [
   { key: 'fc',       label: 'Forecast (Month)', right: true, format: eurCell, tip: 'Full forecast revenue for the month.' },
   { key: 'elapsed',  label: '× Elapsed', right: true, format: pctCell, tip: 'Share of the month that has passed within the period. Future months count 0%.' },
   { key: 'fcToDate', label: '= Forecast to Date', right: true, format: eurCell },
-  { key: 'act',      label: 'Actual Revenue', right: true, format: eurCell },
-  { key: 'variance', label: 'Variance', right: true, format: signedEur, tip: 'Actual Revenue − Forecast to Date.' }
+  { key: 'act',      label: 'Actual with Forecast', right: true, format: eurCell, tip: 'Actual revenue from properties and services that have a forecast that month.' },
+  { key: 'variance', label: 'Variance', right: true, format: signedEur, tip: 'Actual with Forecast − Forecast to Date.' },
+  { key: 'other',    label: 'No Forecast', right: true, format: eurCell, tip: 'Actual revenue with no forecast that month. Left out of the variance.' }
 ];
 function openForecastVarianceDrill(data) {
   const rows = data.monthlyBreakdown
     .filter(m => m.fcRev > 0 || m.actRev > 0)
-    .map(m => ({ month: m.label, fc: m.fcRev, elapsed: m.elapsedFrac * 100, fcToDate: m.fcRevCmp, act: m.actRev, variance: m.actRev - m.fcRevCmp }));
+    .map(m => ({ month: m.label, fc: m.fcRev, elapsed: m.elapsedFrac * 100, fcToDate: m.fcRevCmp, act: m.actRevCmp, variance: m.variance, other: m.actRev - m.actRevCmp }));
   drillWithTotal('Forecast Variance', rows, FC_VAR_COLS, {
     month: 'Total', fc: data.forecastRev,
     elapsed: data.forecastRev ? (data.forecastRevToDate / data.forecastRev) * 100 : null,
-    fcToDate: data.forecastRevToDate, act: data.actualRev, variance: data.actualRev - data.forecastRevToDate
+    fcToDate: data.forecastRevToDate, act: data.actualRevCmp, variance: data.variance, other: data.actualRev - data.actualRevCmp
   });
 }
 
@@ -845,7 +876,7 @@ function openForecastVarianceDrill(data) {
 const FC_VARPCT_COLS = [
   { key: 'name',     label: 'Stream' },
   { key: 'fcToDate', label: 'Forecast to Date', right: true, format: eurCell },
-  { key: 'act',      label: 'Actual Revenue', right: true, format: eurCell },
+  { key: 'act',      label: 'Actual with Forecast', right: true, format: eurCell, tip: 'Actual revenue from properties and services that have a forecast that month.' },
   { key: 'variance', label: 'Variance', right: true, format: signedEur },
   { key: 'pct',      label: 'Own Var %', right: true, format: signedPct, tip: 'This stream\'s variance ÷ its own forecast to date.' },
   { key: 'contrib',  label: 'Contribution', right: true, format: signedPp, tip: 'This stream\'s variance ÷ the total forecast to date. These add up to the card\'s Variance %.' }
@@ -853,10 +884,10 @@ const FC_VARPCT_COLS = [
 function openForecastVariancePctDrill(data) {
   const base = Math.abs(data.forecastRevToDate);
   const rows = data.streamBreakdown
-    .filter(s => s.fcRevCmp !== 0 || s.actRev !== 0)
-    .map(s => ({ name: s.label, fcToDate: s.fcRevCmp, act: s.actRev }));
+    .filter(s => s.fcRevCmp !== 0 || s.actRevCmp !== 0)
+    .map(s => ({ name: s.label, fcToDate: s.fcRevCmp, act: s.actRevCmp }));
   const gapFc = data.forecastRevToDate - rows.reduce((s, r) => s + r.fcToDate, 0);
-  const gapAct = data.actualRev - rows.reduce((s, r) => s + r.act, 0);
+  const gapAct = data.actualRevCmp - rows.reduce((s, r) => s + r.act, 0);
   if (Math.abs(gapFc) > 0.005 || Math.abs(gapAct) > 0.005) rows.push({ name: 'Other', fcToDate: gapFc, act: gapAct });
   rows.forEach(r => {
     r.variance = r.act - r.fcToDate;
@@ -865,10 +896,10 @@ function openForecastVariancePctDrill(data) {
   });
   rows.sort((a, b) => Math.abs(b.variance) - Math.abs(a.variance));
   drillWithTotal('Forecast Variance %', rows, FC_VARPCT_COLS, {
-    name: 'Total', fcToDate: data.forecastRevToDate, act: data.actualRev,
-    variance: data.actualRev - data.forecastRevToDate,
-    pct: safeVariancePct(data.actualRev, data.forecastRevToDate),
-    contrib: base > 0 ? ((data.actualRev - data.forecastRevToDate) / base) * 100 : null
+    name: 'Total', fcToDate: data.forecastRevToDate, act: data.actualRevCmp,
+    variance: data.variance,
+    pct: data.variancePct,
+    contrib: base > 0 ? (data.variance / base) * 100 : null
   });
 }
 
@@ -1171,7 +1202,7 @@ function openProjectedServicesModal(data, cmpData, cmpLabel) {
 // ── KPI grid ──────────────────────────────────────────────────────────────────
 function buildKpiGrid(data, cmpData, cmpRange) {
   const {
-    actualRev, actualExp, actualCapEx, actualNet,
+    actualRev, actualRevCmp, actualExp, actualCapEx, actualNet,
     forecastRev, forecastExp, forecastNet, forecastRevToDate,
     variance, pendingPipeline, pendingReservations,
     pendingSTRTotal, ltrPendingItems, ltrPendingTotal, svcPendingItems, svcPendingTotal,
@@ -1282,17 +1313,18 @@ function buildKpiGrid(data, cmpData, cmpRange) {
   // 3. Forecast Variance
   grid.appendChild(mkKpiCard({
     label: 'Forecast Variance',
-    value: forecastRev > 0 ? fmtVar(actualRev, forecastRevToDate) : '—',
+    value: forecastRev > 0 ? fmtVar(actualRevCmp, forecastRevToDate) : '—',
     variant: varVariant,
     onClick: () => openForecastVarianceDrill(data),
     delta: null, compLabel: '',
     explain: {
-      title: 'Forecast Variance', formula: 'Actual Revenue − Forecast Revenue to date.',
+      title: 'Forecast Variance', formula: 'Actual Revenue with a forecast − Forecast Revenue to date.',
       inputs: [
-        { label: 'Actual Revenue', value: formatEUR(actualRev) },
+        { label: 'Actual Revenue with a forecast', value: formatEUR(actualRevCmp) },
+        { label: 'Revenue with no forecast (left out)', value: formatEUR(actualRev - actualRevCmp) },
         { label: 'Forecast Revenue to date', value: formatEUR(forecastRevToDate) },
         { label: 'Forecast Revenue (full period)', value: formatEUR(forecastRev) },
-        { label: 'Variance', value: fmtVar(actualRev, forecastRevToDate) }
+        { label: 'Variance', value: fmtVar(actualRevCmp, forecastRevToDate) }
       ],
       source: 'analytics-forecast.js calculateDashboardData() (monthElapsedFrac())',
       note: 'Forecast is pro-rated to the part of the period that has elapsed (an in-progress month counts only its elapsed days, future months count 0), so partial actuals are compared like-for-like. The Forecast Revenue card still shows the full-period forecast.'
@@ -1301,7 +1333,7 @@ function buildKpiGrid(data, cmpData, cmpRange) {
 
   // 4. Forecast Variance %
   const varPctStr = forecastRev > 0
-    ? fmtVarPct(actualRev, forecastRevToDate)
+    ? fmtVarPct(actualRevCmp, forecastRevToDate)
     : (actualRev > 0 ? 'No forecast' : '—');
   grid.appendChild(mkKpiCard({
     label: 'Forecast Variance %',
@@ -1310,9 +1342,9 @@ function buildKpiGrid(data, cmpData, cmpRange) {
     onClick: () => openForecastVariancePctDrill(data),
     delta: null, compLabel: '',
     explain: {
-      title: 'Forecast Variance %', formula: '(Actual Revenue − Forecast Revenue to date) ÷ |Forecast Revenue to date| × 100.',
+      title: 'Forecast Variance %', formula: '(Actual Revenue with a forecast − Forecast Revenue to date) ÷ |Forecast Revenue to date| × 100.',
       inputs: [
-        { label: 'Actual Revenue', value: formatEUR(actualRev) },
+        { label: 'Actual Revenue with a forecast', value: formatEUR(actualRevCmp) },
         { label: 'Forecast Revenue to date', value: formatEUR(forecastRevToDate) },
         { label: 'Variance %', value: varPctStr }
       ],
@@ -1713,9 +1745,9 @@ function buildKpiGrid(data, cmpData, cmpRange) {
       const mapeRows = monthlyBreakdown
         .filter(m => m.fcRev > 0 && m.elapsedFrac >= 1)
         .map(m => {
-          const absErr = Math.abs(m.actRev - m.fcRev);
+          const absErr = Math.abs(m.actRevCmp - m.fcRev);
           const pctErr = (absErr / m.fcRev) * 100;
-          return { month: m.label, fcRev: formatEUR(m.fcRev), actRev: formatEUR(m.actRev), absErr: formatEUR(absErr), pctErr: pctErr.toFixed(1) + '%', _pctErr: pctErr };
+          return { month: m.label, fcRev: formatEUR(m.fcRev), actRev: formatEUR(m.actRevCmp), absErr: formatEUR(absErr), pctErr: pctErr.toFixed(1) + '%', _pctErr: pctErr };
         })
         .sort((a, b) => b._pctErr - a._pctErr);
 
@@ -1785,7 +1817,7 @@ function buildKpiGrid(data, cmpData, cmpRange) {
 
 // ── Forecast Performance Insights ─────────────────────────────────────────────
 function buildForecastInsights(data, cmpData, cmpRange) {
-  const { actualRev, forecastRev, forecastRevToDate, variancePct, pendingPipeline,
+  const { actualRev, actualRevCmp, forecastRev, forecastRevToDate, variancePct, pendingPipeline,
           pendingSTRTotal, ltrPendingTotal, svcPendingTotal, svcProjectedTotal,
           streamBreakdown, propertyBreakdown, monthlyBreakdown } = data;
   const cmpLabel = cmpRange?.label || '';
@@ -1797,7 +1829,7 @@ function buildForecastInsights(data, cmpData, cmpRange) {
     if (variancePct < -25) {
       signals.push({
         title: 'Forecast Gap',
-        text: `Actual revenue is ${Math.abs(variancePct).toFixed(0)}% below forecast to date (${fmtVar(actualRev, forecastRevToDate)} variance).`,
+        text: `Actual revenue is ${Math.abs(variancePct).toFixed(0)}% below forecast to date (${fmtVar(actualRevCmp, forecastRevToDate)} variance).`,
         severity: 'At Risk',
         inspect: 'Forecast Variance',
         onClick: () => openForecastVarianceDrill(data)
@@ -1805,7 +1837,7 @@ function buildForecastInsights(data, cmpData, cmpRange) {
     } else if (variancePct < -10) {
       signals.push({
         title: 'Forecast Gap',
-        text: `Actual revenue is ${Math.abs(variancePct).toFixed(0)}% below forecast to date (${fmtVar(actualRev, forecastRevToDate)} variance).`,
+        text: `Actual revenue is ${Math.abs(variancePct).toFixed(0)}% below forecast to date (${fmtVar(actualRevCmp, forecastRevToDate)} variance).`,
         severity: 'Watch',
         inspect: 'Forecast Variance',
         onClick: () => openForecastVarianceDrill(data)
@@ -2058,7 +2090,7 @@ function buildMonthlyTable(data) {
     { label: 'Month' },
     { label: 'Fc Revenue',  right: true, tip: 'Forecast revenue for the month, from property/service forecast records.' },
     { label: 'Actual Rev',  right: true, tip: 'Actual revenue recorded for the month (paid payments + paid invoices).' },
-    { label: 'Variance',    right: true, tip: 'Actual Revenue minus Forecast Revenue.' },
+    { label: 'Variance',    right: true, tip: 'Actual Revenue that has a forecast, minus Forecast Revenue to date.' },
     { label: 'Var %',       right: true, tip: 'Variance as a percentage of Forecast Revenue.' },
     { label: 'Fc OpEx',     right: true, tip: 'Forecast operating expenses for the month.' },
     { label: 'Actual OpEx', right: true, tip: 'Actual operating expenses recorded for the month (excludes CapEx).' },
@@ -2069,8 +2101,8 @@ function buildMonthlyTable(data) {
     m.label,
     formatEUR(m.fcRev),
     formatEUR(m.actRev),
-    fmtVar(m.actRev, m.fcRevCmp),
-    fmtVarPct(m.actRev, m.fcRevCmp),
+    noForecast(m) ? '—' : fmtVar(m.actRevCmp, m.fcRevCmp),
+    noForecast(m) ? '—' : fmtVarPct(m.actRevCmp, m.fcRevCmp),
     formatEUR(m.fcExp),
     formatEUR(m.actExp),
     formatEUR(m.fcNet),
@@ -2087,15 +2119,15 @@ function buildStreamTable(data) {
     { label: 'Stream' },
     { label: 'Forecast', right: true, tip: 'Forecast revenue for this stream over the selected period.' },
     { label: 'Actual',   right: true, tip: 'Actual revenue recorded for this stream over the selected period.' },
-    { label: 'Variance', right: true, tip: 'Actual minus Forecast.' },
+    { label: 'Variance', right: true, tip: 'Actual income that has a forecast, minus Forecast to date.' },
     { label: 'Var %',    right: true, tip: 'Variance as a percentage of Forecast.' }
   ];
   const rows = data.streamBreakdown.map(s => [
     s.label,
     formatEUR(s.fcRev),
     formatEUR(s.actRev),
-    fmtVar(s.actRev, s.fcRevCmp),
-    fmtVarPct(s.actRev, s.fcRevCmp)
+    noForecast(s) ? '—' : fmtVar(s.actRevCmp, s.fcRevCmp),
+    noForecast(s) ? '—' : fmtVarPct(s.actRevCmp, s.fcRevCmp)
   ]);
   return mkModalTable(headers, rows);
 }
@@ -2111,7 +2143,7 @@ function buildPropertyTable(data) {
     { label: 'Property', tip: 'Property with actual, forecast, or pending revenue in the selected period.' },
     { label: 'Forecast', right: true, tip: 'Forecast revenue for this property over the selected period.' },
     { label: 'Actual', right: true, tip: 'Actual revenue recorded for this property over the selected period.' },
-    { label: 'Variance', right: true, tip: 'Actual minus Forecast.' },
+    { label: 'Variance', right: true, tip: 'Actual income that has a forecast, minus Forecast to date.' },
     { label: 'Var %', right: true, tip: 'Variance as a percentage of Forecast.' },
     ...(hasPending ? [{ label: 'Pending', right: true, tip: 'Confirmed pending revenue (Short-Term + Long-Term Rental) not yet collected for this property.' }] : []),
     { label: '' }
@@ -2128,8 +2160,8 @@ function buildPropertyTable(data) {
       r.label,
       formatEUR(r.fcRev),
       formatEUR(r.actRev),
-      fmtVar(r.actRev, r.fcRevCmp),
-      fmtVarPct(r.actRev, r.fcRevCmp),
+      noForecast(r) ? '—' : fmtVar(r.actRevCmp, r.fcRevCmp),
+      noForecast(r) ? '—' : fmtVarPct(r.actRevCmp, r.fcRevCmp),
       ...(hasPending ? [r.pending > 0 ? formatEUR(r.pending) : '—'] : [])
     ].forEach((val, i) => {
       const isRight = i > 0;
@@ -2377,12 +2409,12 @@ function openStreamDetailModal(s, data) {
     inputs: [{ label: 'Total', value: formatEUR(s.actRev) }],
     source: 'analytics-forecast.js:558 computeStreamBreakdown()'
   }));
-  summaryBoxes.appendChild(mkSummaryBox('Variance',         fmtVar(s.actRev, s.fcRevCmp), fmtVarPct(s.actRev, s.fcRevCmp), {
+  summaryBoxes.appendChild(mkSummaryBox('Variance',         fmtVar(s.actRevCmp, s.fcRevCmp), fmtVarPct(s.actRevCmp, s.fcRevCmp), {
     title: 'Variance', formula: 'Actual Revenue − Forecast Revenue for this stream.',
     inputs: [
-      { label: 'Actual Revenue', value: formatEUR(s.actRev) },
+      { label: 'Actual Revenue with a forecast', value: formatEUR(s.actRevCmp) },
       { label: 'Forecast Revenue', value: formatEUR(s.fcRev) },
-      { label: 'Variance', value: fmtVar(s.actRev, s.fcRevCmp) }
+      { label: 'Variance', value: fmtVar(s.actRevCmp, s.fcRevCmp) }
     ],
     source: 'analytics-forecast.js:558 computeStreamBreakdown()'
   }));
@@ -2480,21 +2512,21 @@ function buildStreamKpiRow(data) {
     style: 'display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px'
   });
   for (const s of streams) {
-    const variance = s.actRev - s.fcRevCmp;
+    const variance = s.variance;
     grid.appendChild(mkKpiCard({
       label: s.label,
       value: formatEUR(s.actRev),
       subtitle: s.fcRev > 0 ? `Forecast ${formatEUR(s.fcRev)}` : 'No forecast set',
       variant: s.fcRev > 0 ? (variance > 0 ? 'success' : variance < 0 ? 'danger' : '') : '',
-      delta: s.fcRev > 0 ? safeVariancePct(s.actRev, s.fcRevCmp) : null,
+      delta: s.fcRev > 0 ? s.variancePct : null,
       compLabel: 'forecast',
       onClick: () => openStreamDetailModal(s, data),
       explain: {
         title: `${s.label} — Actual vs Forecast`, formula: 'Actual: sum of paid payments + paid invoices resolved to this stream in the selected period. Forecast: sum of this stream\'s forecast revenue for the same months.',
         inputs: [
-          { label: 'Actual Revenue', value: formatEUR(s.actRev) },
+          { label: 'Actual Revenue with a forecast', value: formatEUR(s.actRevCmp) },
           { label: 'Forecast Revenue', value: formatEUR(s.fcRev) },
-          { label: 'Variance', value: fmtVar(s.actRev, s.fcRevCmp) }
+          { label: 'Variance', value: fmtVar(s.actRevCmp, s.fcRevCmp) }
         ],
         source: 'analytics-forecast.js:558 computeStreamBreakdown()'
       }
@@ -2520,7 +2552,7 @@ function renderMonthlyCharts(data) {
   const netData    = data.monthlyBreakdown.map(m => Math.round(m.actNet));
   const fcNetData  = months.map((_, i) => fcRevData[i] - fcExpData[i]);
   const varPctData = data.monthlyBreakdown.map(m => {
-    const p = safeVariancePct(m.actRev, m.fcRevCmp);
+    const p = m.variancePct;
     return p !== null ? Math.round(p * 10) / 10 : 0;
   });
 
@@ -2541,12 +2573,12 @@ function renderMonthlyCharts(data) {
         const summaryBoxes = el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' });
         summaryBoxes.appendChild(mkSummaryBox('Actual Revenue', formatEUR(m.actRev)));
         summaryBoxes.appendChild(mkSummaryBox('Budget (Forecast)', formatEUR(m.fcRev)));
-        summaryBoxes.appendChild(mkSummaryBox('Variance', fmtVar(m.actRev, m.fcRevCmp), fmtVarPct(m.actRev, m.fcRevCmp), {
+        summaryBoxes.appendChild(mkSummaryBox('Variance', fmtVar(m.actRevCmp, m.fcRevCmp), fmtVarPct(m.actRevCmp, m.fcRevCmp), {
           title: 'Variance', formula: 'Actual Revenue − Forecast Revenue for the month.',
           inputs: [
-            { label: 'Actual Revenue', value: formatEUR(m.actRev) },
+            { label: 'Actual Revenue with a forecast', value: formatEUR(m.actRevCmp) },
             { label: 'Budget (Forecast)', value: formatEUR(m.fcRev) },
-            { label: 'Variance', value: fmtVar(m.actRev, m.fcRevCmp) }
+            { label: 'Variance', value: fmtVar(m.actRevCmp, m.fcRevCmp) }
           ],
           source: 'analytics-forecast.js:445 calculateDashboardData()'
         }));
@@ -2586,12 +2618,12 @@ function renderMonthlyCharts(data) {
         const summaryBoxes = el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' });
         summaryBoxes.appendChild(mkSummaryBox('Actual Revenue', formatEUR(m.actRev)));
         summaryBoxes.appendChild(mkSummaryBox('Budget (Forecast)', formatEUR(m.fcRev)));
-        summaryBoxes.appendChild(mkSummaryBox('Variance', fmtVar(m.actRev, m.fcRevCmp), fmtVarPct(m.actRev, m.fcRevCmp), {
+        summaryBoxes.appendChild(mkSummaryBox('Variance', fmtVar(m.actRevCmp, m.fcRevCmp), fmtVarPct(m.actRevCmp, m.fcRevCmp), {
           title: 'Variance', formula: 'Actual Revenue − Forecast Revenue for the month.',
           inputs: [
-            { label: 'Actual Revenue', value: formatEUR(m.actRev) },
+            { label: 'Actual Revenue with a forecast', value: formatEUR(m.actRevCmp) },
             { label: 'Budget (Forecast)', value: formatEUR(m.fcRev) },
-            { label: 'Variance', value: fmtVar(m.actRev, m.fcRevCmp) }
+            { label: 'Variance', value: fmtVar(m.actRevCmp, m.fcRevCmp) }
           ],
           source: 'analytics-forecast.js:445 calculateDashboardData()'
         }));
@@ -2607,9 +2639,9 @@ function renderMonthlyCharts(data) {
             ['Forecast revenue for the month', formatEUR(m.fcRev)],
             ['× Share of the month elapsed', `${(m.elapsedFrac * 100).toFixed(0)}%`],
             ['= Forecast to date', formatEUR(fcToDate)],
-            ['Actual revenue', formatEUR(m.actRev)],
-            ['Variance (actual − forecast to date)', fmtVar(m.actRev, fcToDate)],
-            [el('strong', {}, 'Variance % (variance ÷ forecast to date)'), el('strong', {}, fmtVarPct(m.actRev, fcToDate))]
+            ['Actual revenue with a forecast', formatEUR(m.actRevCmp)],
+            ['Variance (actual − forecast to date)', fmtVar(m.actRevCmp, fcToDate)],
+            [el('strong', {}, 'Variance % (variance ÷ forecast to date)'), el('strong', {}, fmtVarPct(m.actRevCmp, fcToDate))]
           ]
         ));
 
@@ -2664,7 +2696,7 @@ function renderMonthlyCharts(data) {
   if (accuracyTrendMonths.length > 0) {
     const accLabels = accuracyTrendMonths.map(m => m.label);
     const accData   = accuracyTrendMonths.map(m => {
-      const pct = (Math.abs(m.actRev - m.fcRev) / m.fcRev) * 100;
+      const pct = (Math.abs(m.actRevCmp - m.fcRev) / m.fcRev) * 100;
       return Math.round(pct * 10) / 10;
     });
 
@@ -2720,17 +2752,17 @@ function renderMonthlyCharts(data) {
         if (!m) return;
         const body = el('div', { style: 'display:flex;flex-direction:column;gap:16px' });
 
-        const absErr = Math.abs(m.actRev - m.fcRev);
+        const absErr = Math.abs(m.actRevCmp - m.fcRev);
         const pctErr = m.fcRev > 0 ? (absErr / m.fcRev) * 100 : null;
 
         const summaryBoxes = el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' });
         summaryBoxes.appendChild(mkSummaryBox('Forecast', formatEUR(m.fcRev)));
-        summaryBoxes.appendChild(mkSummaryBox('Actual', formatEUR(m.actRev)));
+        summaryBoxes.appendChild(mkSummaryBox('Actual with Forecast', formatEUR(m.actRevCmp)));
         summaryBoxes.appendChild(mkSummaryBox('Abs Error', formatEUR(absErr), pctErr !== null ? pctErr.toFixed(1) + '% error' : '', {
           title: 'Abs Error', formula: '|Actual Revenue − Forecast Revenue| for the month; the % Error is Abs Error ÷ Forecast Revenue × 100 — the per-month term averaged into MAPE.',
           inputs: [
             { label: 'Forecast', value: formatEUR(m.fcRev) },
-            { label: 'Actual', value: formatEUR(m.actRev) },
+            { label: 'Actual with Forecast', value: formatEUR(m.actRevCmp) },
             { label: 'Abs Error', value: formatEUR(absErr) }
           ],
           source: 'analytics-forecast.js:460 calculateDashboardData()'
@@ -2740,7 +2772,7 @@ function renderMonthlyCharts(data) {
 
         // How this month's error feeds the MAPE average
         const n = accuracyTrendMonths.length;
-        const mapeAvg = accuracyTrendMonths.reduce((s2, x) => s2 + Math.abs(x.actRev - x.fcRev) / x.fcRev * 100, 0) / n;
+        const mapeAvg = accuracyTrendMonths.reduce((s2, x) => s2 + Math.abs(x.actRevCmp - x.fcRev) / x.fcRev * 100, 0) / n;
         body.appendChild(mkSectionLabel('Share of Forecast Accuracy (MAPE)'));
         body.appendChild(mkModalTable(
           [{ label: 'Step' }, { label: 'Value', right: true }],
@@ -2792,12 +2824,12 @@ function renderBreakdownCharts(data) {
         const summaryBoxes = el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' });
         summaryBoxes.appendChild(mkSummaryBox('Actual Revenue', formatEUR(s.actRev)));
         summaryBoxes.appendChild(mkSummaryBox('Budget (Forecast)', formatEUR(s.fcRev)));
-        summaryBoxes.appendChild(mkSummaryBox('Variance', fmtVar(s.actRev, s.fcRevCmp), fmtVarPct(s.actRev, s.fcRevCmp), {
+        summaryBoxes.appendChild(mkSummaryBox('Variance', fmtVar(s.actRevCmp, s.fcRevCmp), fmtVarPct(s.actRevCmp, s.fcRevCmp), {
           title: 'Variance', formula: 'Actual Revenue − Forecast Revenue for this stream.',
           inputs: [
-            { label: 'Actual Revenue', value: formatEUR(s.actRev) },
+            { label: 'Actual Revenue with a forecast', value: formatEUR(s.actRevCmp) },
             { label: 'Budget (Forecast)', value: formatEUR(s.fcRev) },
-            { label: 'Variance', value: fmtVar(s.actRev, s.fcRevCmp) }
+            { label: 'Variance', value: fmtVar(s.actRevCmp, s.fcRevCmp) }
           ],
           source: 'analytics-forecast.js:558 computeStreamBreakdown()'
         }));
@@ -2846,12 +2878,12 @@ function renderBreakdownCharts(data) {
         const summaryBoxes = el('div', { style: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' });
         summaryBoxes.appendChild(mkSummaryBox('Actual Revenue', formatEUR(prop.actRev)));
         summaryBoxes.appendChild(mkSummaryBox('Budget (Forecast)', formatEUR(prop.fcRev)));
-        summaryBoxes.appendChild(mkSummaryBox('Variance', fmtVar(prop.actRev, prop.fcRevCmp), fmtVarPct(prop.actRev, prop.fcRevCmp), {
+        summaryBoxes.appendChild(mkSummaryBox('Variance', fmtVar(prop.actRevCmp, prop.fcRevCmp), fmtVarPct(prop.actRevCmp, prop.fcRevCmp), {
           title: 'Variance', formula: 'Actual Revenue − Forecast Revenue for this property.',
           inputs: [
-            { label: 'Actual Revenue', value: formatEUR(prop.actRev) },
+            { label: 'Actual Revenue with a forecast', value: formatEUR(prop.actRevCmp) },
             { label: 'Budget (Forecast)', value: formatEUR(prop.fcRev) },
-            { label: 'Variance', value: fmtVar(prop.actRev, prop.fcRevCmp) }
+            { label: 'Variance', value: fmtVar(prop.actRevCmp, prop.fcRevCmp) }
           ],
           source: 'analytics-forecast.js:618 computePropertyBreakdown()'
         }));
