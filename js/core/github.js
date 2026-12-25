@@ -928,6 +928,24 @@ function keepNeverSynced(merged, remote, local) {
   }
 }
 
+// "Can we reach GitHub?" check that never leaves a merge base the local data
+// doesn't match. fetchDb() alone advances the base without applying what it
+// read, so the next push would take newer records there for edits or deletions
+// made here. With no base yet, the read is applied (catch up); otherwise the
+// previous base is put back. Throws when GitHub cannot be read.
+export function checkRemote() {
+  _syncGen++;
+  const run = pushQueue.catch(() => null).then(async () => {
+    const { owner, repo, branch, dbPath } = state.github;
+    const prevBase = state.github.remoteDb;
+    if (!prevBase) return catchUpBeforePush(revTargetOf(owner, repo, branch, dbPath));
+    await fetchDb();
+    state.github.remoteDb = prevBase;
+  });
+  pushQueue = run.catch(() => null);
+  return run;
+}
+
 async function doPushDb(message = 'Update data') {
   const { owner, repo, branch, dbPath, token } = state.github;
   if (!owner || !repo) throw new Error('GitHub not configured');

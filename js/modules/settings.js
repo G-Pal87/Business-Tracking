@@ -1,7 +1,7 @@
 // Settings module: GitHub config, FX rates, services catalog, business info, team
 import { state, markDirty } from '../core/state.js';
 import { el, openModal, closeModal, confirmDialog, toast, select, input, formRow, textarea, button, attachSortFilter, fmtDate } from '../core/ui.js';
-import { ghFetch, saveConfig, clearConfig, fetchDb, saveLocalCache, listGithubFolder, fetchGithubFile, uploadGithubFile, uploadGithubFileEncrypted, fetchGithubFileEncrypted, deleteGithubFile, assertDataLocationPresent, adoptStoredToken, allowDbRollbackForRestore, nextDbRev, forgetDbRevision } from '../core/github.js';
+import { ghFetch, saveConfig, clearConfig, fetchDb, checkRemote, saveLocalCache, listGithubFolder, fetchGithubFile, uploadGithubFile, uploadGithubFileEncrypted, fetchGithubFileEncrypted, deleteGithubFile, assertDataLocationPresent, adoptStoredToken, allowDbRollbackForRestore, nextDbRev, forgetDbRevision } from '../core/github.js';
 import { canDecryptWith, setRotationPending, isRotationPending, hasPreviousKeys, supportsCompression } from '../core/crypto.js';
 import { generateDataKey, importDataKeyFromBase64, installDataKey, clearDataKey, isUnlocked, hasWrappedKeyConfigured, hasSessionWrapKey, unlockOnLogin, isEncryptedEnvelope, encryptJsonToEnvelope, decryptEnvelopeToJson, encryptFilename, decryptFilename, exportActiveDataKeyBase64, generateDebugKey, installDebugKey, exportActiveDebugKeyBase64, hasDebugKeyConfigured, isDebugKeyUnlocked, encryptJsonWithDebugKey } from '../core/crypto.js';
 import { verifyPassword } from '../core/auth.js';
@@ -976,7 +976,7 @@ function buildEncryptionCard() {
         genBtn.textContent = 'Checking connection…';
         let attachments;
         try {
-          await fetchDb();
+          await checkRemote();
           attachments = [...collectAttachments(), ...(await collectBackupAttachments()), ...(await collectBackupSnapshots())];
         } catch (e) {
           genBtn.disabled = false;

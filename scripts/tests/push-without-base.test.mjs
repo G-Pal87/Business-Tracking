@@ -99,3 +99,32 @@ test('never-synced data keeps its own records and does not revert newer ones', a
   assert.ok(by['old-local'] && by.p3);
   assert.equal(out.settings.rate, 2);
 });
+
+// The key-change screen downloads db.json only to check the connection.
+test('a connection check before any successful read does not let a push revert newer changes', async () => {
+  await setRemote(theirs());
+  startFromCache({ ...base(), _syncedAt: T - 9 * H, _syncedPlain: { settings: base().settings } });
+  await gh.checkRemote();
+  assert.ok(state.db.payments.some(p => p.id === 'p3'));
+  state.dirty = true;
+  await gh.pushDb('t');
+  const out = await readRemote();
+  assert.equal(out.payments.find(p => p.id === 'p1').status, 'paid');
+  assert.ok(out.payments.some(p => p.id === 'p3'));
+});
+
+test('a connection check leaves the merge base alone, so others\' changes are not read as deleted here', async () => {
+  await setRemote(base());
+  startFromCache({ ...base(), _syncedAt: T - 9 * H, _syncedPlain: { settings: base().settings } });
+  await gh.checkRemote();           // first read: base and data match
+  await setRemote(theirs());
+  await gh.checkRemote();           // check again after someone else saved
+  state.db.payments[1] = { ...state.db.payments[1], amount: 55, updatedAt: Date.now() };
+  state.dirty = true;
+  await gh.pushDb('t');
+  const out = await readRemote();
+  const by = Object.fromEntries(out.payments.map(p => [p.id, p]));
+  assert.equal(by.p1.status, 'paid');
+  assert.equal(by.p2.amount, 55);
+  assert.ok(by.p3);
+});
