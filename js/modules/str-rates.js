@@ -7,7 +7,7 @@ import { listActive, listActivePayments, byId, upsert, softDelete, newId, format
 import { fetchICal, parseICal, mergeBlocksChecked, isOwnerBlockSummary } from '../core/ical.js';
 import { publishSnapshotBranch, fetchBranchFileText, dispatchRepoEvent } from '../core/github.js';
 import { AIRBNB_CLEANING_FEE } from '../core/config.js';
-import { feeSettings, propertyFeeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, weekendFactor, isWeekendNight, leadDays, isLastMinute, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
+import { feeSettings, propertyFeeSettings, bookingFeeModel, bookingFeeRate, airbnbRatePerNight, payoutPerNight, payoutForRate, airbnbCheckoutFor, feedGuestFeePct, targetBase, cleaningFeeFor, weekendFactor, isWeekendNight, leadDays, isLastMinute, LAST_MINUTE_DAYS, LAST_MINUTE_WEIGHT, FEE_MODEL_LABEL } from '../core/airbnb-fees.js';
 import { combineInstalments } from '../core/airbnb-instalments.js';
 import { growthFor, selectPools, netOfDeductions, finishedNights, OWN_YEAR_NIGHTS, LONG_STAY_NIGHTS, LONG_STAY_WEIGHT } from '../core/pricing-model.js';
 import { buildAirbnbList, rowStatus } from '../core/airbnb-list.js';
@@ -1139,7 +1139,7 @@ export function buildRatesFeed(propertyId, horizonDays = FEED_HORIZON_DAYS) {
   // under the old split model) — js/core/airbnb-fees.js.
   const af         = state.db.settings?.airbnb || {};
   const fs         = propertyFeeSettings(af, byId('properties', propertyId));
-  const cleanFee   = af.cleaningFee     != null ? af.cleaningFee     : AIRBNB_CLEANING_FEE;
+  const cleanFee   = cleaningFeeFor(af, byId('properties', propertyId), AIRBNB_CLEANING_FEE);
   const globalDisc = af.globalDiscountPct || 0;
 
   const showPrices = sitePricesVisible(prop);
@@ -1504,6 +1504,26 @@ function build() {
   syncWeekend();
   propSel.addEventListener('change', syncWeekend);
   bar.appendChild(field('Weekend %', wkndI, 'Added on Friday and Saturday nights for this property. Empty = the figure in Settings.'));
+  // Per-property cleaning fee; empty = the one in Settings.
+  const cleanI = input({ type: 'number', min: '0', step: '1' });
+  const syncCleaning = () => {
+    const p = byId('properties', _propId);
+    cleanI.placeholder = String(cleaningFeeFor(state.db.settings?.airbnb, null, AIRBNB_CLEANING_FEE));
+    cleanI.value = p?.cleaningFee != null ? String(p.cleaningFee) : '';
+  };
+  cleanI.onchange = () => {
+    const p = byId('properties', _propId);
+    if (!p) return;
+    const v = parseFloat(cleanI.value);
+    const cleaningFee = Number.isFinite(v) ? Math.max(0, v) : null;
+    if ((p.cleaningFee ?? null) === cleaningFee) return;
+    upsert('properties', { ...p, cleaningFee });
+    toast(`Cleaning fee for ${p.name}: ${cleaningFee == null ? 'as in Settings' : formatMoney(cleaningFee, p.currency || 'EUR', { maxFrac: 2 })}`, 'success');
+    setTimeout(rerender, 150);
+  };
+  syncCleaning();
+  propSel.addEventListener('change', syncCleaning);
+  bar.appendChild(field('Cleaning fee', cleanI, 'Charged once per booking for this listing, and shown on the website. Empty = the figure in Settings.'));
   bar.appendChild(field('Yearly growth %', growI, "How much last year's prices are raised per year. Empty = measured from this property's history."));
   bar.appendChild(sitePriceBtn);
   // Drops this property's confirmed targets from this month on, so the app's
@@ -1745,11 +1765,13 @@ function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender,
   host.appendChild(box);
 }
 
-// The listing's cleaning fee: the flat one from Settings (used on the website),
+// The listing's cleaning fee (its own or the one in Settings; used on the website),
 // and what its most recently booked Airbnb stay was actually charged.
 function cleaningFeeLine(propertyId, ccy) {
   const af = state.db.settings?.airbnb || {};
-  const flat = af.cleaningFee != null ? af.cleaningFee : AIRBNB_CLEANING_FEE;
+  const prop = byId('properties', propertyId);
+  const fee = cleaningFeeFor(af, prop, AIRBNB_CLEANING_FEE);
+  const source = prop?.cleaningFee != null ? "this listing's own" : 'from Settings';
   const booked = p => String(p.airbnbBookingDate || checkInOf(p));
   const last = combineInstalments(paymentsOfProperty(propertyId).filter(p =>
     p.source === 'airbnb' && p.status !== 'materialized' && isReservationNight(p)))
@@ -1757,8 +1779,8 @@ function cleaningFeeLine(propertyId, ccy) {
     .sort((a, b) => booked(b).localeCompare(booked(a)))[0];
   const money = (v, c) => formatMoney(v, c, { maxFrac: 2 });
   return el('div', { class: 'str-clean', 'data-testid': 'cleaning-fee' },
-    el('strong', {}, `Cleaning fee: ${money(flat, ccy)} per booking`),
-    el('span', { class: 'muted' }, ' (from Settings). '),
+    el('strong', {}, `Cleaning fee: ${money(fee, ccy)} per booking`),
+    el('span', { class: 'muted' }, ` (${source}). `),
     el('span', { class: 'muted' }, last
       ? `Last Airbnb booking of this listing was charged ${money(Number(last.airbnbCleaningFee), last.currency || ccy)}${last.airbnbBookingDate ? ` (booked ${fmtDate(last.airbnbBookingDate)})` : ''}.`
       : 'No Airbnb booking of this listing shows a cleaning fee yet.'));

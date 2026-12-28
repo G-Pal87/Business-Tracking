@@ -147,6 +147,14 @@ export function guestTotalOf(p, fs = feeSettings()) {
   return base * (1 + (guestFee + fs.taxPct) / 100);
 }
 
+// The cleaning fee per booking for one listing: its own (property.cleaningFee,
+// 0 included), else the one in Settings, else `fallback`.
+export function cleaningFeeFor(af, prop, fallback) {
+  const own = prop?.cleaningFee;
+  if (own != null && own !== '' && Number(own) >= 0) return Number(own);
+  return num(af?.cleaningFee, fallback);
+}
+
 // ── Confirmed monthly targets ────────────────────────────────────────────────
 // Targets confirmed before this change were payouts per night; they're read
 // on the Airbnb-rate scale (× (1 + guest fee) ÷ (1 − old host fee) — what

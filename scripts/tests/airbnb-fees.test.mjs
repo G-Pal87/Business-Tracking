@@ -108,3 +108,10 @@ test('guest total: no guest fee on host-only bookings', () => {
   near(f.guestTotalOf(newBk, fs), 1131.6);
   near(f.guestTotalOf(oldBk, fs), 1140);
 });
+
+test('a listing uses its own cleaning fee, else the one in Settings', () => {
+  assert.equal(f.cleaningFeeFor({ cleaningFee: 50 }, { cleaningFee: 35 }, 40), 35);
+  assert.equal(f.cleaningFeeFor({ cleaningFee: 50 }, { cleaningFee: 0 }, 40), 0);
+  assert.equal(f.cleaningFeeFor({ cleaningFee: 50 }, { cleaningFee: null }, 40), 50);
+  assert.equal(f.cleaningFeeFor({}, {}, 40), 40);
+});

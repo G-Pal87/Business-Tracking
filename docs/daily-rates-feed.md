@@ -125,4 +125,4 @@ Prices hidden (`showPrices: false`) — availability only:
 | `basis`          | `confirmed target` or `suggested`. |
 
 Cleaning is charged **once per booking**, not per night (`cleaningFee` / `cleaningGuestTotal`,
-present only when prices are shown). The feed covers the next `horizonDays` days (default 365).
+present only when prices are shown; the listing's own fee if set, else the one in Settings). The feed covers the next `horizonDays` days (default 365).
