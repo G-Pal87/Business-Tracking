@@ -37,6 +37,7 @@
 .str-list-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 12px 20px 4px; }
 .str-list-head h3 { margin: 0; font-size: 16px; }
 .str-list > .fx-hint { padding: 0 20px 8px; }
+.str-clean { padding: 0 20px 10px; font-size: 13px; }
 .str-row {
   display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
   padding: 12px 20px; border-top: 1px solid var(--border); font-size: 13px;
@@ -83,6 +84,7 @@
   .str-cols .str-dates, .str-cols .str-status { display: none; }
   .str-list-head, .str-row { padding-left: 14px; padding-right: 14px; }
   .str-list > .fx-hint { padding-left: 14px; padding-right: 14px; }
+  .str-clean { padding-left: 14px; padding-right: 14px; }
   .str-month { flex-wrap: wrap; justify-content: center; }
   .str-month strong { min-width: 0; flex: 1; }
   .str-month .muted { flex: 1 1 100%; margin: 0; text-align: center; }

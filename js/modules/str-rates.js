@@ -1697,6 +1697,7 @@ function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender,
     el('span', { class: left ? 'muted' : 'str-done' }, left ? `${left} to do` : '✓ All entered')));
   box.appendChild(el('div', { class: 'fx-hint' },
     'Type these into Airbnb\'s calendar, then tick each row. Last-minute and gap-night discounts aren\'t included.'));
+  box.appendChild(cleaningFeeLine(propertyId, ccy));
   box.appendChild(el('label', { class: 'str-all' }, 'Change all months by',
     pctInput(prop?.priceAdjustPct, '0', 'Percentage change for all months', null), '%',
     el('span', { class: 'muted' }, 'A month\'s own figure replaces this. Your own prices stay as typed.')));
@@ -1742,6 +1743,25 @@ function renderAirbnbList(host, { propertyId, histMap, suggest, ccy, onRerender,
   box.appendChild(el('button', { type: 'button', class: 'str-more', onClick: () => { _listAll = !_listAll; onRerender(); } },
     _listAll ? 'Show the next 3 months only' : 'Show all 12 months'));
   host.appendChild(box);
+}
+
+// The listing's cleaning fee: the flat one from Settings (used on the website),
+// and what its most recently booked Airbnb stay was actually charged.
+function cleaningFeeLine(propertyId, ccy) {
+  const af = state.db.settings?.airbnb || {};
+  const flat = af.cleaningFee != null ? af.cleaningFee : AIRBNB_CLEANING_FEE;
+  const booked = p => String(p.airbnbBookingDate || checkInOf(p));
+  const last = combineInstalments(paymentsOfProperty(propertyId).filter(p =>
+    p.source === 'airbnb' && p.status !== 'materialized' && isReservationNight(p)))
+    .filter(p => Number(p.airbnbCleaningFee) > 0)
+    .sort((a, b) => booked(b).localeCompare(booked(a)))[0];
+  const money = (v, c) => formatMoney(v, c, { maxFrac: 2 });
+  return el('div', { class: 'str-clean', 'data-testid': 'cleaning-fee' },
+    el('strong', {}, `Cleaning fee: ${money(flat, ccy)} per booking`),
+    el('span', { class: 'muted' }, ' (from Settings). '),
+    el('span', { class: 'muted' }, last
+      ? `Last Airbnb booking of this listing was charged ${money(Number(last.airbnbCleaningFee), last.currency || ccy)}${last.airbnbBookingDate ? ` (booked ${fmtDate(last.airbnbBookingDate)})` : ''}.`
+      : 'No Airbnb booking of this listing shows a cleaning fee yet.'));
 }
 
 // ── KPI cards ─────────────────────────────────────────────────────────────────
