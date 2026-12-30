@@ -5,6 +5,7 @@ import { el, openModal, attachBreakdownTools } from '../core/ui.js';
 import { state, subscribe } from '../core/state.js';
 import { formatEUR, byId, toEUR, dataStamp, sameDataStamp } from '../core/data.js';
 import { todayYmd, addDaysYmd, diffDaysYmd } from '../core/dates.js';
+import { isSettledByCredit } from '../core/credit-notes.js';
 
 // ── View-data memo ────────────────────────────────────────────────────────────
 
@@ -638,6 +639,8 @@ export function classifyInvoice(inv, todayStr = todayYmd()) {
   if (s === 'draft') return 'draft';
   if (s === 'cancelled' || s === 'void') return 'void';
   if (s === 'overdue') return 'overdue';
+  // A refund still to be paid back has no due date and is never "overdue".
+  if (inv.docType === 'credit_note' && !inv.dueDate) return 'outstanding';
   const due = invoiceDueDate(inv);
   return due && due < todayStr ? 'overdue' : 'outstanding';
 }
@@ -662,6 +665,8 @@ export function invoiceBuckets(invs, todayStr = todayYmd()) {
     if (c === 'paid') { r.paid.push(i); r.paidGross += invoiceGrossEUR(i); r.paidNet += invoiceNetEUR(i); }
     else if (c === 'draft') r.draft.push(i);
     else if (c === 'void')  r.voided.push(i);
+    // Credited in full before payment: nothing is owed, so nothing is chased.
+    else if (isSettledByCredit(state.db?.invoices, i)) continue;
     else {
       const g = invoiceGrossEUR(i);
       r.outstanding.push(i); r.outstandingGross += g;

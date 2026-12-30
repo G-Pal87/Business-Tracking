@@ -3,6 +3,7 @@ import { byId, formatMoney } from './data.js';
 import { state } from './state.js';
 import { fmtDate, toast } from './ui.js';
 import { loadLib } from './libs.js';
+import { isCreditNote, printable } from './credit-notes.js';
 
 export const PDF_TEMPLATES = [
   { value: 'standard',  label: 'Standard',      description: 'Clean two-column header, light table' },
@@ -236,6 +237,13 @@ function bizLines(biz) {
   ].filter(Boolean);
 }
 
+// A credit note asks for no payment, so it carries no bank details.
+function forDocument(biz, invoice) {
+  return isCreditNote(invoice) ? { ...biz, iban: '', bic: '', swift: '' } : biz;
+}
+
+const creditedRef = invoice => `${invoice.creditOfNumber || ''}`;
+
 function clientLines(client) {
   return [
     client.address,
@@ -334,7 +342,7 @@ function renderNotes(doc, invoice, y, margin) {
   // Heading + at least the first line must fit, else start on a new page.
   if (y + 14 + lineH > limit) { doc.addPage(); y = margin; }
   doc.setTextColor(120);
-  doc.text('NOTES', margin, y);
+  doc.text(isCreditNote(invoice) ? 'REASON' : 'NOTES', margin, y);
   doc.setTextColor(0);
   y += 14;
   doc.setFontSize(9);
@@ -355,7 +363,7 @@ function renderNotes(doc, invoice, y, margin) {
 async function renderStandard(doc, invoice) {
   await loadAllFonts(doc);
   const client = byId('clients', invoice.clientId) || {};
-  const biz    = state.db.settings?.business || {};
+  const biz    = forDocument(state.db.settings?.business || {}, invoice);
   const team   = (state.db.settings?.team || []).find(t => t.id === invoice.owner);
   const ownerName = team?.name || (invoice.owner === 'rita' ? 'Rita' : invoice.owner === 'you' ? 'Owner' : 'Team');
 
@@ -366,7 +374,7 @@ async function renderStandard(doc, invoice) {
 
   doc.setFontSize(28);
   doc.setFont('DMSans', 'bold');
-  doc.text('INVOICE', margin, y);
+  doc.text(isCreditNote(invoice) ? 'CREDIT NOTE' : 'INVOICE', margin, y);
   y += 20;
   doc.setFontSize(11);
   // Left column ends before the invoice-number column at rightX.
@@ -379,7 +387,7 @@ async function renderStandard(doc, invoice) {
 
   doc.setFontSize(9);
   doc.setTextColor(120);
-  doc.text('Invoice No', rightX, ry);
+  doc.text(isCreditNote(invoice) ? 'Credit Note No' : 'Invoice No', rightX, ry);
   doc.setTextColor(0);
   doc.setFontSize(14);
   doc.setFont('DMSans', 'bold');
@@ -394,9 +402,11 @@ async function renderStandard(doc, invoice) {
   doc.text(fmtDate(invoice.issueDate), rightX, ry + 12);
   ry += 24;
   doc.setTextColor(120);
-  doc.text('Due', rightX, ry);
+  doc.text(isCreditNote(invoice) ? 'Credits invoice' : 'Due', rightX, ry);
   doc.setTextColor(0);
-  doc.text(fmtDate(invoice.dueDate), rightX, ry + 12);
+  doc.text(isCreditNote(invoice)
+    ? `${creditedRef(invoice)} dated ${fmtDate(invoice.creditOfDate)}`
+    : fmtDate(invoice.dueDate), rightX, ry + 12);
   doc.setTextColor(0);
 
   y = Math.max(y, ry) + 20;
@@ -426,7 +436,7 @@ async function renderStandard(doc, invoice) {
 async function renderCorporate(doc, invoice) {
   await loadAllFonts(doc);
   const client = byId('clients', invoice.clientId) || {};
-  const biz    = state.db.settings?.business || {};
+  const biz    = forDocument(state.db.settings?.business || {}, invoice);
   const team   = (state.db.settings?.team || []).find(t => t.id === invoice.owner);
   const ownerName = team?.name || (invoice.owner === 'rita' ? 'Rita' : invoice.owner === 'you' ? 'Owner' : 'Team');
 
@@ -459,10 +469,10 @@ async function renderCorporate(doc, invoice) {
   doc.setFontSize(9);
 
   // "INVOICE" right in white
-  doc.setFontSize(30);
+  doc.setFontSize(isCreditNote(invoice) ? 24 : 30);
   doc.setFont('DMSans', 'bold');
   doc.setTextColor(255, 255, 255);
-  doc.text('INVOICE', W - margin, 36, { align: 'right' });
+  doc.text(isCreditNote(invoice) ? 'CREDIT NOTE' : 'INVOICE', W - margin, 36, { align: 'right' });
   // Invoice number in gold accent
   doc.setFontSize(11);
   doc.setFont('DMSans', 'normal');
@@ -470,7 +480,9 @@ async function renderCorporate(doc, invoice) {
   doc.text(`No. ${invoice.number || 'DRAFT'}`, W - margin, 54, { align: 'right' });
   doc.setTextColor(200, 210, 230);
   doc.setFontSize(9);
-  doc.text(`Issued: ${fmtDate(invoice.issueDate)}  •  Due: ${fmtDate(invoice.dueDate)}`, W - margin, 70, { align: 'right' });
+  doc.text(isCreditNote(invoice)
+    ? `Issued: ${fmtDate(invoice.issueDate)}  •  Credits invoice ${creditedRef(invoice)} of ${fmtDate(invoice.creditOfDate)}`
+    : `Issued: ${fmtDate(invoice.issueDate)}  •  Due: ${fmtDate(invoice.dueDate)}`, W - margin, 70, { align: 'right' });
 
   doc.setTextColor(0);
   doc.setFont('DMSans', 'normal');
@@ -539,7 +551,7 @@ async function renderCorporate(doc, invoice) {
 async function renderMinimal(doc, invoice) {
   await loadAllFonts(doc);
   const client = byId('clients', invoice.clientId) || {};
-  const biz    = state.db.settings?.business || {};
+  const biz    = forDocument(state.db.settings?.business || {}, invoice);
   const team   = (state.db.settings?.team || []).find(t => t.id === invoice.owner);
   const ownerName = team?.name || (invoice.owner === 'rita' ? 'Rita' : invoice.owner === 'you' ? 'Owner' : 'Team');
 
@@ -556,10 +568,10 @@ async function renderMinimal(doc, invoice) {
   let y = 52;
 
   // INVOICE large
-  doc.setFontSize(32);
+  doc.setFontSize(isCreditNote(invoice) ? 26 : 32);
   doc.setFont('DMSans', 'bold');
   doc.setTextColor(20, 20, 20);
-  doc.text('INVOICE', margin, y);
+  doc.text(isCreditNote(invoice) ? 'CREDIT NOTE' : 'INVOICE', margin, y);
 
   // Invoice number right-aligned, accent color
   doc.setFontSize(22);
@@ -587,7 +599,13 @@ async function renderMinimal(doc, invoice) {
   doc.setFontSize(9);
   doc.setTextColor(120);
   doc.text(`Issued  ${fmtDate(invoice.issueDate)}`, W - margin, y, { align: 'right' });
-  doc.text(`Due      ${fmtDate(invoice.dueDate)}`, W - margin, y + 28, { align: 'right' });
+  const metaY = y;
+  if (isCreditNote(invoice)) {
+    doc.text(`Credits invoice ${creditedRef(invoice)}`, W - margin, y + 14, { align: 'right' });
+    doc.text(`dated ${fmtDate(invoice.creditOfDate)}`, W - margin, y + 26, { align: 'right' });
+  } else {
+    doc.text(`Due      ${fmtDate(invoice.dueDate)}`, W - margin, y + 28, { align: 'right' });
+  }
   y += 14 + (nameLines.length - 1) * 13;
 
   doc.setFont('DMSans', 'normal');
@@ -597,6 +615,7 @@ async function renderMinimal(doc, invoice) {
 
   doc.setTextColor(0);
   y += 20;
+  if (isCreditNote(invoice)) y = Math.max(y, metaY + 40);
 
   // Bill-to box (light gray background)
   const boxInnerW = W - margin * 2 - 20;
@@ -641,7 +660,7 @@ async function renderLuxury(doc, invoice) {
   await loadAllFonts(doc);
 
   const client = byId('clients', invoice.clientId) || {};
-  const biz    = state.db.settings?.business || {};
+  const biz    = forDocument(state.db.settings?.business || {}, invoice);
 
   const W    = 595.28;
   const ML   = 42;          // 56px * 0.744
@@ -703,7 +722,7 @@ async function renderLuxury(doc, invoice) {
   doc.setFont('Georgia', 'bolditalic');
   doc.setFontSize(28);
   doc.setTextColor(...GOLD);
-  doc.text('Invoice', MR, y, { align: 'right' });
+  doc.text(isCreditNote(invoice) ? 'Credit Note' : 'Invoice', MR, y, { align: 'right' });
 
   // Right: ghost number — Arial bolditalic 42pt #E5D9BB
   doc.setFont('helvetica', 'bolditalic');
@@ -732,7 +751,7 @@ async function renderLuxury(doc, invoice) {
   doc.setTextColor(...GOLD);
   doc.text('BILLED TO', C1, y, { charSpace: 1.35 });
   doc.text('ISSUED',    C2, y, { charSpace: 1.35 });
-  doc.text('DUE',       C3, y, { charSpace: 1.35 });
+  doc.text(isCreditNote(invoice) ? 'CREDITS INVOICE' : 'DUE', C3, y, { charSpace: 1.35 });
   y += 13; // label→value gap: label cap(4pt) + margin(4.5pt) + value cap(7pt) ≈ 13pt
 
   // Values — Georgia bolditalic 10pt #31302E (Word: Georgia 10pt bold italic)
@@ -757,7 +776,12 @@ async function renderLuxury(doc, invoice) {
 
   // Issued / Due values — same config as Billed To
   doc.text(fmtDate(invoice.issueDate), C2, valueY);
-  doc.text(fmtDate(invoice.dueDate),   C3, valueY);
+  if (isCreditNote(invoice)) {
+    doc.text(creditedRef(invoice), C3, valueY);
+    doc.text(fmtDate(invoice.creditOfDate), C3, valueY + LH);
+  } else {
+    doc.text(fmtDate(invoice.dueDate), C3, valueY);
+  }
 
   y += billH + 27;
 
@@ -894,7 +918,12 @@ async function renderLuxury(doc, invoice) {
   doc.text(formatMoney(invoice.total, invoice.currency), MR, y, { align: 'right' });
   y += 18;
 
-  // Luxury template: no notes section per the golden reference.
+  // Luxury template: no notes section per the golden reference. A credit note
+  // still has to say why it was issued.
+  if (isCreditNote(invoice)) {
+    doc.setFont('DMSans', 'normal');
+    y = renderNotes(doc, invoice, y, ML);
+  }
 
   // ── Footer (.foot: margin-top 40px→30pt, border-top, padding-top 18px→13.5pt)
   const footerFields = [
@@ -959,6 +988,9 @@ export async function generateInvoicePDF(invoice, templateOverride) {
   // e.g. to skip a no-op re-upload, relies on this).
   doc.setCreationDate(invoice.issueDate ? new Date(invoice.issueDate) : new Date(0));
   doc.setFileId(await stableFileId(invoice.id));
+
+  // Credit notes are stored as negative amounts and printed as positive ones.
+  if (isCreditNote(invoice)) invoice = printable(invoice);
 
   const tpl = templateOverride || state.db.settings?.business?.invoiceTemplate || 'standard';
 

@@ -13,6 +13,7 @@ import { encryptFilename, decryptFilename, isUnlocked } from '../core/crypto.js'
 import { loadLib } from '../core/libs.js';
 import { downloadCsv, findAmountsInText } from '../core/csv.js';
 import { invoiceDateFrom, summaryLineKind, importedTax, nextSequence, headerFromLines, splitQuantity } from '../core/invoice-import.js';
+import { isCreditNote, CREDIT_NUMBER, creditNotesOf, creditedTotal, isFullyCredited, nextCreditNumber, creditTotals, followOriginal, isSettledByCredit, creditStatusLabel, printable } from '../core/credit-notes.js';
 
 // Returns the display status for an invoice. Sent invoices past their due date
 // are shown as overdue without changing the stored value.
@@ -21,12 +22,21 @@ function effectiveStatus(inv) {
   return inv.status;
 }
 
+// The status badge: credit notes have their own words, and an invoice that was
+// credited in full says so.
+function statusBadge(inv, eff) {
+  if (isCreditNote(inv)) return { label: creditStatusLabel(inv), css: inv.status === 'paid' ? 'success' : 'info' };
+  if (inv.status !== 'draft' && isFullyCredited(state.db.invoices, inv)) return { label: 'Credited', css: 'info' };
+  return INVOICE_STATUSES[eff] || { label: eff, css: '' };
+}
+
 function exportInvoicesCSV(rows) {
   const clientMap = new Map(listActive('clients').map(c => [c.id, c]));
-  const header = ['Invoice Name', 'Number', 'Client', 'Issue Date', 'Due Date', 'Owner', 'Status', 'Currency', 'Subtotal', 'Tax', 'Total', 'Total EUR', 'Stream', 'Notes'];
+  const header = ['Invoice Name', 'Number', 'Client', 'Issue Date', 'Due Date', 'Owner', 'Status', 'Currency', 'Subtotal', 'Tax', 'Total', 'Total EUR', 'Stream', 'Notes', 'Type'];
   const lines = [header];
   for (const r of rows) {
-    const eff = effectiveStatus(r);
+    const eff = isCreditNote(r) ? creditStatusLabel(r)
+      : isSettledByCredit(state.db.invoices, r) ? 'Credited' : effectiveStatus(r);
     lines.push([
       invoicePdfFilename(r),
       r.number || '',
@@ -41,7 +51,8 @@ function exportInvoicesCSV(rows) {
       r.total ?? '',
       toEUR(r.total, r.currency, r.issueDate).toFixed(2),
       r.stream || '',
-      r.notes || ''
+      r.notes || '',
+      isCreditNote(r) ? 'Credit note' : 'Invoice'
     ]);
   }
   // core/csv.js: RFC 4180 quoting, formula-injection guard, UTF-8 BOM.
@@ -90,7 +101,7 @@ export default {
 // and sanitized by invoicePdfPath — avoids double-suffixing complex numbers.
 function invoicePdfFilename(inv) {
   const num = String(inv.number || inv.id);
-  if (!/^\d+$/.test(num)) return num;
+  if (!/^\d+$/.test(num) && !CREDIT_NUMBER.test(num)) return num;
   const client = byId('clients', inv.clientId);
   const clientPart = client
     ? (client.billingCode || sanitizeClientName(client.name))
@@ -383,6 +394,8 @@ function build() {
   const deleteSelBtn = button('', { variant: 'danger', onClick: async () => {
     const count = selected.size;
     if (!count) return;
+    const kept = [...selected].filter(id => creditNotesOf(state.db.invoices, id).some(n => !selected.has(n.id)));
+    if (kept.length) { toast('Some of these have credit notes. Delete the credit notes first, or select them too.', 'warning', 6000); return; }
     const ok = await confirmDeleteTwice(`${count} invoice(s)`);
     if (!ok) return;
     for (const id of [...selected]) {
@@ -486,7 +499,7 @@ function build() {
     rows.sort((a, b) => {
       const d = (b.issueDate || '').localeCompare(a.issueDate);
       if (d !== 0) return d;
-      return parseInt(b.number || '0', 10) - parseInt(a.number || '0', 10);
+      return (parseInt(b.number || '0', 10) || 0) - (parseInt(a.number || '0', 10) || 0);
     });
 
     // Update KPI cards — single pass using cached statuses
@@ -497,10 +510,14 @@ function build() {
       const eur = toEUR(r.total, r.currency, r.issueDate);
       const st = _invStatCache.get(r.id);
       // Drafts haven't been issued yet — keep them out of "Total Issued".
-      if (st !== 'draft') { totalV += eur; totalN++; }
-      if (st === 'paid')    { paidV += eur; paidN++;    paidRows.push(r); }
-      else if (st === 'sent')    { sentV += eur; sentN++;    sentRows.push(r); }
-      else if (st === 'overdue') { overdueV += eur; overdueN++; overdueRows.push(r); }
+      // Credit notes lower the amounts but are not counted as invoices, and an
+      // invoice credited in full is no longer waiting for payment.
+      const n = isCreditNote(r) ? 0 : 1;
+      if (st !== 'draft') { totalV += eur; totalN += n; }
+      if (st === 'paid')    { paidV += eur; paidN += n;    paidRows.push(r); }
+      else if (isSettledByCredit(state.db.invoices, r)) continue;
+      else if (st === 'sent')    { sentV += eur; sentN += n;    sentRows.push(r); }
+      else if (st === 'overdue') { overdueV += eur; overdueN += n; overdueRows.push(r); }
     }
     totalKpi.valEl.textContent   = formatEUR(totalV);
     totalKpi.subEl.textContent   = `${totalN} invoices`;
@@ -550,7 +567,7 @@ function build() {
     const buildRow = (r) => {
       const client = clientMap.get(r.clientId);
       const eff = _invStatCache.get(r.id);
-      const st = INVOICE_STATUSES[eff] || { label: eff, css: '' };
+      const st = statusBadge(r, eff);
 
       const chk = el('input', { type: 'checkbox', style: 'cursor:pointer' });
       rowChks.push(chk);
@@ -571,6 +588,7 @@ function build() {
       tr.appendChild(chkTd);
       const nameTd = el('td', { style: 'font-weight:600;white-space:nowrap' }, invoicePdfFilename(r));
       nameTd.dataset.sort = String(parseInt(r.number || '0', 10) || r.number || '');
+      if (isCreditNote(r)) nameTd.appendChild(el('span', { class: 'badge accent', style: 'margin-left:8px' }, 'Credit note'));
       tr.appendChild(nameTd);
       tr.appendChild(el('td', {}, client?.name || '-'));
       tr.appendChild(el('td', {}, fmtDate(r.issueDate)));
@@ -585,8 +603,15 @@ function build() {
         if (r.source === 'pdf_import' && (r.pdfPath || r.pdfData)) downloadOriginalPDF(r); else downloadInvoicePDF(r, `${invoicePdfFilename(r)}.pdf`);
       }}));
       actions.appendChild(button('Edit', { variant: 'sm ghost', onClick: (e) => { e.stopPropagation(); openBuilder(r); }}));
+      if (!isCreditNote(r) && ['sent', 'overdue', 'paid'].includes(r.status) && !isFullyCredited(state.db.invoices, r)) {
+        actions.appendChild(button('Credit note', { variant: 'sm ghost', onClick: (e) => { e.stopPropagation(); openCreditNote(null, r); }}));
+      }
       actions.appendChild(button('Del', { variant: 'sm ghost', onClick: async (e) => {
         e.stopPropagation();
+        if (creditNotesOf(state.db.invoices, r.id).length) {
+          toast('This invoice has a credit note. Delete the credit note first.', 'warning', 6000);
+          return;
+        }
         const ok = await confirmDeleteTwice(r.number || 'this invoice');
         if (ok) {
           _invStatCache = new Map();
@@ -666,7 +691,7 @@ function nextInvoiceSequence(year, excludeId) {
 // on a PDF), matching nextInvoiceSequence above — only deleted DRAFTS free it.
 export function invoiceNumberTaken(number, year, excludeId = null) {
   if (!number) return false;
-  const numeric = /^\d+$/.test(number);
+  const numeric = /^\d+$/.test(number) || CREDIT_NUMBER.test(number);
   return (state.db.invoices || []).some(i =>
     i.id !== excludeId && i.number === number &&
     !(i.deletedAt && i.status === 'draft') &&
@@ -681,7 +706,7 @@ export function findDuplicateInvoiceNumbers() {
   const seen = new Map();
   for (const i of listActive('invoices')) {
     if (!i.number || i.status === 'draft') continue;
-    const key = /^\d+$/.test(i.number) ? `${(i.issueDate || '').slice(0, 4)}|${i.number}` : `*|${i.number}`;
+    const key = /^\d+$/.test(i.number) || CREDIT_NUMBER.test(i.number) ? `${(i.issueDate || '').slice(0, 4)}|${i.number}` : `*|${i.number}`;
     const arr = seen.get(key) || [];
     arr.push(i);
     seen.set(key, arr);
@@ -694,6 +719,7 @@ export function findDuplicateInvoiceNumbers() {
 // its own id, e.g. from time-off). To start a NEW invoice with some fields
 // pre-filled, pass `null` and `{ defaults: { clientId, ... } }`.
 export function openBuilder(existing, { onSaved, defaults = null } = {}) {
+  if (isCreditNote(existing)) { openCreditNote(existing, byId('invoices', existing.creditOfId), { onSaved }); return; }
   const clients = listActive('clients');
   if (clients.length === 0) { toast('Add a client first', 'warning'); return; }
 
@@ -958,56 +984,22 @@ export function openBuilder(existing, { onSaved, defaults = null } = {}) {
     }
     recalcInvoice();
 
+    // Credit notes already issued against this invoice must still fit it.
+    const notes = existing ? creditNotesOf(state.db.invoices, inv.id) : [];
+    if (notes.length) {
+      if (inv.clientId !== existing.clientId || inv.currency !== existing.currency) {
+        toast('This invoice has a credit note, so its client and currency cannot change', 'danger'); return;
+      }
+      if (inv.status === 'draft') { toast('An invoice with a credit note cannot go back to draft', 'danger'); return; }
+      if (inv.total < creditedTotal(state.db.invoices, inv.id) - 0.005) {
+        toast('The total cannot be less than what has been credited', 'danger'); return;
+      }
+    }
+
     // Generate and upload PDF BEFORE upsert so the doSave debounce doesn't
     // race with the GitHub upload commit (two concurrent commits to the same
     // branch cause GitHub to cancel one of them).
-    let pdfUploadStatus = null;
-    if (inv.source !== 'pdf_import') {
-      // Encrypted filenames use a random IV, so invoicePdfPath() returns a
-      // different path on every call. Reuse the stored path when it still
-      // decrypts to this invoice's canonical name — otherwise the unchanged-PDF
-      // check below never matches and every save re-uploads (and renames).
-      let pdfPath = null;
-      if (existing?.pdfPath) {
-        try { if (!(await invoiceNeedsPathUpdate({ ...inv, pdfPath: existing.pdfPath }))) pdfPath = existing.pdfPath; }
-        catch { /* can't decrypt the stored name here — fall back to a fresh path */ }
-      }
-      if (!pdfPath) pdfPath = await invoicePdfPath(inv);
-      const origText = save.textContent;
-      save.disabled = true;
-      save.textContent = 'Checking PDF…';
-      try {
-        const pdfDoc = await generateInvoicePDF(inv);
-        const dataUri = pdfDoc.output('datauristring');
-        const b64 = dataUri.split(',')[1];
-        if (!b64) throw new Error('PDF generation produced empty content');
-        const newHash = await sha256Hex(b64);
-
-        if (existing?.pdfPath === pdfPath && existing?.pdfHash === newHash) {
-          // Rendered PDF is byte-identical to what's already uploaded — skip
-          // the upload + commit, the edit only touched fields the PDF doesn't print.
-          inv.pdfPath = pdfPath;
-          inv.pdfHash = newHash;
-          pdfUploadStatus = 'unchanged';
-        } else {
-          save.textContent = 'Uploading PDF…';
-          await uploadGithubFileEncrypted(pdfPath, b64, 'Update file');
-          // Delete the old file if the path changed (e.g. number, client, or date was edited)
-          if (existing?.pdfPath && existing.pdfPath !== pdfPath) {
-            try { await deleteGithubFile(existing.pdfPath, null, 'Delete file'); } catch { /* old file already gone */ }
-          }
-          inv.pdfPath = pdfPath;
-          inv.pdfHash = newHash;
-          pdfUploadStatus = 'success';
-        }
-      } catch (err) {
-        console.error('Invoice PDF upload failed:', err);
-        pdfUploadStatus = err.message || 'unknown error';
-      } finally {
-        save.disabled = false;
-        save.textContent = origText;
-      }
-    }
+    const pdfUploadStatus = inv.source !== 'pdf_import' ? await uploadInvoicePdf(inv, existing, save) : null;
 
     // Single upsert — pdfPath/pdfHash are already set if upload succeeded or was skipped
     upsert('invoices', inv);
@@ -1022,6 +1014,166 @@ export function openBuilder(existing, { onSaved, defaults = null } = {}) {
   const cancel = button('Cancel', { onClick: closeModal });
 
   openModal({ title: existing ? 'Edit Invoice' : 'New Invoice', body, footer: [historyButton('invoices', existing), cancel, preview, save].filter(Boolean), large: true });
+}
+
+// Builds the PDF and puts it in the repository, setting pdfPath/pdfHash on
+// `inv`. Returns 'success', 'unchanged' or what went wrong.
+async function uploadInvoicePdf(inv, existing, save) {
+  // Encrypted filenames use a random IV, so invoicePdfPath() returns a
+  // different path on every call. Reuse the stored path when it still
+  // decrypts to this invoice's canonical name — otherwise the unchanged-PDF
+  // check below never matches and every save re-uploads (and renames).
+  let pdfPath = null;
+  if (existing?.pdfPath) {
+    try { if (!(await invoiceNeedsPathUpdate({ ...inv, pdfPath: existing.pdfPath }))) pdfPath = existing.pdfPath; }
+    catch { /* can't decrypt the stored name here — fall back to a fresh path */ }
+  }
+  if (!pdfPath) pdfPath = await invoicePdfPath(inv);
+  const origText = save.textContent;
+  save.disabled = true;
+  save.textContent = 'Checking PDF…';
+  try {
+    const pdfDoc = await generateInvoicePDF(inv);
+    const dataUri = pdfDoc.output('datauristring');
+    const b64 = dataUri.split(',')[1];
+    if (!b64) throw new Error('PDF generation produced empty content');
+    const newHash = await sha256Hex(b64);
+
+    if (existing?.pdfPath === pdfPath && existing?.pdfHash === newHash) {
+      // Rendered PDF is byte-identical to what's already uploaded — skip
+      // the upload + commit, the edit only touched fields the PDF doesn't print.
+      inv.pdfPath = pdfPath;
+      inv.pdfHash = newHash;
+      return 'unchanged';
+    }
+    save.textContent = 'Uploading PDF…';
+    await uploadGithubFileEncrypted(pdfPath, b64, 'Update file');
+    // Delete the old file if the path changed (e.g. number, client, or date was edited)
+    if (existing?.pdfPath && existing.pdfPath !== pdfPath) {
+      try { await deleteGithubFile(existing.pdfPath, null, 'Delete file'); } catch { /* old file already gone */ }
+    }
+    inv.pdfPath = pdfPath;
+    inv.pdfHash = newHash;
+    return 'success';
+  } catch (err) {
+    console.error('Invoice PDF upload failed:', err);
+    return err.message || 'unknown error';
+  } finally {
+    save.disabled = false;
+    save.textContent = origText;
+  }
+}
+
+// ============ CREDIT NOTE ============
+// A new note against `original`, or an existing one being edited. Client,
+// owner, currency and tax rate come from the invoice; the lines start as its
+// lines and can be reduced or removed for a partial credit.
+export function openCreditNote(existing, original, { onSaved } = {}) {
+  if (!original || original.deletedAt) { toast('The invoice this credit note belongs to was deleted. Restore it first.', 'warning', 6000); return; }
+  const mode = existing?.creditMode || (original.status === 'paid' ? 'refund' : 'offset');
+  const issueI = input({ type: 'date', value: existing?.issueDate || today() });
+  const numberI = input({ value: existing?.number || '', placeholder: '' });
+  const statuses = mode === 'refund'
+    ? [['draft', 'Draft'], ['sent', 'Refund due'], ['paid', 'Refunded']]
+    : [['draft', 'Draft'], ['sent', 'Issued']];
+  const startStatus = existing ? (mode === 'offset' && existing.status !== 'draft' ? 'sent' : existing.status) : 'sent';
+  const statusS = select(statuses.map(([value, label]) => ({ value, label })), startStatus);
+  const paidI = input({ type: 'date', value: existing?.paidDate || today() });
+  const paidRow = formRow('Refund Date', paidI);
+  const syncPaidRow = () => { paidRow.style.display = mode === 'refund' && statusS.value === 'paid' ? '' : 'none'; };
+  statusS.addEventListener('change', syncPaidRow);
+  syncPaidRow();
+  const reasonT = textarea({ placeholder: 'Why is this credit note issued?' });
+  reasonT.value = existing?.notes || '';
+
+  const source = existing ? existing.lineItems : original.lineItems;
+  const lines = (source || []).map(l => ({ ...l, quantity: Math.abs(l.quantity), rate: Math.abs(l.rate) }));
+
+  const hint = () => { numberI.placeholder = `Auto: ${nextCreditNumber(state.db.invoices, (issueI.value || today()).slice(0, 4), existing?.id)}`; };
+  issueI.addEventListener('change', hint);
+  hint();
+
+  const linesList = el('div', {});
+  const totalsDiv = el('div', { style: 'margin-top:12px;font-weight:700' });
+  const recalc = () => {
+    const t = creditTotals(lines, original);
+    totalsDiv.textContent = `Credit: ${formatMoney(Math.abs(t.total), original.currency)} (including ${t.taxRate}% tax)`;
+  };
+  const draw = () => {
+    linesList.innerHTML = '';
+    lines.forEach((li, idx) => {
+      const qtyI = input({ type: 'number', value: li.quantity, min: 0, step: 0.25 });
+      const rateI = input({ type: 'number', value: li.rate, min: 0, step: 0.01 });
+      qtyI.oninput = () => { li.quantity = Number(qtyI.value) || 0; recalc(); };
+      rateI.oninput = () => { li.rate = Number(rateI.value) || 0; recalc(); };
+      linesList.appendChild(el('div', { class: 'form-row horizontal', style: 'align-items:flex-end' },
+        formRow(li.description || 'Line', qtyI),
+        formRow(`Rate (${SERVICE_UNITS[li.unit] || li.unit || 'item'})`, rateI),
+        button('\u00d7', { variant: 'sm ghost', onClick: () => { lines.splice(idx, 1); draw(); } })
+      ));
+    });
+    recalc();
+  };
+  draw();
+
+  const body = el('div', {});
+  body.appendChild(el('div', { style: 'margin-bottom:10px;font-size:13px;color:var(--text-muted)' },
+    `Credits invoice ${original.number || ''} of ${fmtDate(original.issueDate)}, ${byId('clients', original.clientId)?.name || ''}, ${formatMoney(original.total, original.currency)}. ` +
+    (mode === 'refund' ? 'The invoice is paid, so this records money to return.' : 'The invoice is not paid yet, so this lowers what is owed.')));
+  body.appendChild(el('div', { class: 'form-row horizontal' }, formRow('Credit Note No', numberI), formRow('Status', statusS)));
+  body.appendChild(el('div', { class: 'form-row horizontal' }, formRow('Issue Date', issueI), paidRow));
+  body.appendChild(el('div', { class: 'card-title mb-8' }, 'Quantities and rates to credit'));
+  body.appendChild(linesList);
+  body.appendChild(totalsDiv);
+  body.appendChild(formRow('Reason', reasonT));
+
+  // The record as the form stands.
+  const snapshot = () => {
+    const year = (issueI.value || today()).slice(0, 4);
+    const note = {
+      ...(existing || { id: newId('inv'), docType: 'credit_note', creditOfId: original.id, creditMode: mode }),
+      creditOfNumber: original.number || '',
+      creditOfDate: original.issueDate || '',
+      number: numberI.value.trim() || nextCreditNumber(state.db.invoices, year, existing?.id),
+      clientId: original.clientId,
+      owner: original.owner,
+      stream: original.stream,
+      currency: original.currency,
+      issueDate: issueI.value,
+      dueDate: '',
+      status: statusS.value,
+      notes: reasonT.value.trim(),
+      ...creditTotals(lines, original)
+    };
+    if (mode === 'refund' && note.status === 'paid') note.paidDate = paidI.value || today();
+    else delete note.paidDate;
+    return followOriginal(note, original);
+  };
+
+  const preview = button('Preview', { onClick: () => previewInvoice(snapshot(), original.clientId) });
+  const save = button('Save Credit Note', { variant: 'primary', onClick: async () => {
+    if (!issueI.value) { toast('Issue date is required', 'danger'); return; }
+    if (issueI.value < (original.issueDate || '')) { toast('A credit note cannot be dated before its invoice', 'danger'); return; }
+    const note = snapshot();
+    if (!note.lineItems.length) { toast('Nothing to credit: give at least one line a quantity and rate', 'danger'); return; }
+    const already = creditedTotal(state.db.invoices, original.id, note.id);
+    const left = Math.round(((Number(original.total) || 0) - already) * 100) / 100;
+    if (-note.total > left + 0.005) {
+      toast(`You can credit at most ${formatMoney(left, original.currency)} on this invoice`, 'danger'); return;
+    }
+    if (invoiceNumberTaken(note.number, note.issueDate.slice(0, 4), note.id)) {
+      toast(`Number ${note.number} is already in use`, 'danger'); return;
+    }
+    const status = await uploadInvoicePdf(note, existing, save);
+    upsert('invoices', note);
+    if (status !== 'success' && status !== 'unchanged') toast(`Credit note ${note.number} could not be uploaded to the repo.`, 'danger', 6000);
+    toast(existing ? 'Credit note updated' : 'Credit note saved', 'success');
+    closeModal();
+    if (onSaved) setTimeout(onSaved, 220);
+    else setTimeout(() => navigate('invoices'), 200);
+  }});
+
+  openModal({ title: existing ? 'Edit Credit Note' : 'New Credit Note', body, footer: [historyButton('invoices', existing), button('Cancel', { onClick: closeModal }), preview, save].filter(Boolean), large: true });
 }
 
 export function openPreview(id) {
@@ -1043,6 +1195,7 @@ function ensureLuxuryFonts() {
 }
 
 function renderLuxuryPreview(inv, client, biz) {
+  const credit = isCreditNote(inv);
   const subLine = [
     biz.legalSuffix || '',
     biz.registrationNumber ? `Reg ${biz.registrationNumber}` : '',
@@ -1125,7 +1278,7 @@ function renderLuxuryPreview(inv, client, biz) {
           ${bizDetails.length ? `<div class="lux-biz-details">${bizDetails.map(escape).join('<br>')}</div>` : ''}
         </div>
         <div class="lux-invoice-block">
-          <div class="lux-invoice-word">Invoice</div>
+          <div class="lux-invoice-word">${credit ? 'Credit Note' : 'Invoice'}</div>
           <div class="lux-invoice-num">#${escape(inv.number || 'DRAFT')}</div>
         </div>
       </div>
@@ -1140,8 +1293,8 @@ function renderLuxuryPreview(inv, client, biz) {
           <div class="lux-value">${escape(fmtDate(inv.issueDate))}</div>
         </div>
         <div>
-          <div class="lux-label">Due</div>
-          <div class="lux-value">${escape(fmtDate(inv.dueDate))}</div>
+          <div class="lux-label">${credit ? 'Credits invoice' : 'Due'}</div>
+          <div class="lux-value">${escape(credit ? `${inv.creditOfNumber} · ${fmtDate(inv.creditOfDate)}` : fmtDate(inv.dueDate))}</div>
         </div>
       </div>
       <table class="lux-items">
@@ -1159,13 +1312,18 @@ function renderLuxuryPreview(inv, client, biz) {
           <div class="lux-row lux-total"><span>Total</span><span>${escape(formatMoney(inv.total, inv.currency))}</span></div>
         </div>
       </div>
-      ${footerFields.length ? `<footer class="lux-footer">${footerHtml}</footer>` : ''}
+      ${credit && inv.notes ? `<div style="margin-top:24px;font-size:13px">Reason: ${escape(inv.notes)}</div>` : ''}
+      ${footerFields.length && !credit ? `<footer class="lux-footer">${footerHtml}</footer>` : ''}
     </div>`;
 }
 
-function previewInvoice(inv, clientId) {
+function previewInvoice(record, clientId) {
+  const credit = isCreditNote(record);
+  const inv    = credit ? printable(record) : record;
   const client = byId('clients', clientId) || {};
-  const biz    = state.db.settings?.business || {};
+  const biz    = credit
+    ? { ...state.db.settings?.business, iban: '', bic: '', swift: '' }
+    : state.db.settings?.business || {};
   const tpl    = state.db.settings?.business?.invoiceTemplate || 'standard';
   const body   = el('div', {});
   const preview = el('div', { class: 'invoice-preview' });
@@ -1177,7 +1335,7 @@ function previewInvoice(inv, clientId) {
     preview.innerHTML = `
     <div class="inv-hdr">
       <div>
-        <h1>INVOICE</h1>
+        <h1>${credit ? 'CREDIT NOTE' : 'INVOICE'}</h1>
         <div class="inv-party">
           <strong>${escape(biz.name || 'Your Business')}</strong><br>
           ${escape(biz.address || '')}<br>
@@ -1191,7 +1349,7 @@ function previewInvoice(inv, clientId) {
       <div class="inv-meta">
         <div style="font-size:16px;font-weight:700;margin-bottom:12px">${escape(inv.number || 'DRAFT')}</div>
         Issued: ${escape(fmtDate(inv.issueDate))}<br>
-        Due: ${escape(fmtDate(inv.dueDate))}<br>
+        ${credit ? `Credits invoice ${escape(inv.creditOfNumber)} of ${escape(fmtDate(inv.creditOfDate))}` : `Due: ${escape(fmtDate(inv.dueDate))}`}<br>
         <br>
         <strong>BILL TO:</strong><br>
         ${escape(client.name || '')}<br>
@@ -1297,11 +1455,11 @@ function previewInvoice(inv, clientId) {
   }
 
   const pdfBtn = button('Download PDF', { variant: 'primary', onClick: () => {
-    if (inv.source === 'pdf_import' && (inv.pdfPath || inv.pdfData)) downloadOriginalPDF(inv); else downloadInvoicePDF(inv);
+    if (inv.source === 'pdf_import' && (inv.pdfPath || inv.pdfData)) downloadOriginalPDF(inv); else downloadInvoicePDF(record, `${invoicePdfFilename(record)}.pdf`);
   }});
   // Stacked: previewing from the invoice builder must not throw the invoice away.
   const closeBtn = button('Close', { onClick: () => previewModal.close() });
-  const previewModal = openModal({ title: `Invoice ${inv.number || 'Preview'}`, body, footer: [closeBtn, pdfBtn], large: true, stacked: true });
+  const previewModal = openModal({ title: `${credit ? 'Credit note' : 'Invoice'} ${inv.number || 'Preview'}`, body, footer: [closeBtn, pdfBtn], large: true, stacked: true });
 }
 
 function escape(s) {
@@ -1502,6 +1660,7 @@ function openPDFImport() {
 
   const importBtn = button('Import', { variant: 'primary', onClick: async () => {
     const items = (parsed?.lineItems?.length > 0) ? parsed.lineItems : manualItems;
+    if (parsed?.creditNote) { toast('This is a credit note. Make it with the Credit note button on its invoice.', 'warning', 6000); return; }
     if (items.length === 0) { toast('Add at least one line item before importing', 'warning'); return; }
     const issueDate  = dateI.value || today();
     const dueDate    = dueDateI.value || addDays(issueDate, 30);
@@ -1693,7 +1852,8 @@ function parsePDFInvoice(lines, fallbackStream = 'customer_success') {
   const header = headerFromLines(lines);
   invoiceDate ||= header.date;
   invoiceNumber ||= header.number;
-  return { invoiceDate, invoiceNumber, clientName, lineItems, tax: importedTax(subtotal, taxAmount, totals) };
+  const creditNote = lines.some(l => /\bCN-\d+\b|^\s*credit note\b/i.test(l));
+  return { creditNote, invoiceDate, invoiceNumber, clientName, lineItems, tax: importedTax(subtotal, taxAmount, totals) };
 }
 
 // ===== PDF viewer / download helpers =====

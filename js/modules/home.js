@@ -21,6 +21,7 @@ import { getAttentionItems, openRentCheckModal } from './attention.js';
 import { calendarSyncProblems, propertySyncStatus, calSyncSettings, lastPull, refreshNow } from './calsync-app.js';
 import { classifyInvoice, invoiceDueDate, invoiceGrossEUR, invoiceNetEUR } from './analytics-helpers.js';
 import { notesToDo, upcomingReminders, noteTitle, isExpenseNote } from '../core/notes.js';
+import { isCreditNote, creditNotesOf } from '../core/credit-notes.js';
 
 // Notes open in the Notes page's own module instance (router descriptor).
 const notesModule = () => getModules().find(d => d.id === 'notes')?.load?.() || Promise.resolve(null);
@@ -262,11 +263,16 @@ function weekEvents(props, strProps, stays, today) {
   }
   const clients = new Map(listActive('clients').map(c => [c.id, c.name]));
   for (const i of listActive('invoices')) {
-    if (classifyInvoice(i, today) !== 'outstanding') continue;
+    if (isCreditNote(i) || classifyInvoice(i, today) !== 'outstanding') continue;
     const due = invoiceDueDate(i);
     if (!inWin(due)) continue;
+    // What is still due after any credit notes against it.
+    const owed = invoiceGrossEUR(i) + creditNotesOf(state.db.invoices, i.id)
+      .filter(n => n.creditMode === 'offset' && n.status !== 'draft')
+      .reduce((s, n) => s + invoiceGrossEUR(n), 0);
+    if (owed < 0.005) continue;
     ev.push({ date: due, order: 4, kind: 'invoice', badge: '#', label: 'Invoice due', tone: 'accent', title: `#${i.number || '—'} · ${clients.get(i.clientId) || i.clientName || 'Client'}`,
-      sub: 'payment due', right: eur0(invoiceGrossEUR(i)), onClick: () => navigate('invoices') });
+      sub: 'payment due', right: eur0(owed), onClick: () => navigate('invoices') });
   }
   for (const n of upcomingReminders(today, WEEK_DAYS)) {
     ev.push({ date: n.remindOn, order: 5, kind: 'reminder', badge: '⏰', label: 'Reminder', tone: 'accent', title: noteTitle(n),

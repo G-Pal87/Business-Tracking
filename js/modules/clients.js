@@ -3,6 +3,7 @@ import { state } from '../core/state.js';
 import { el, openModal, closeModal, confirmDialog, toast, select, input, formRow, textarea, button, fmtDate, buildMultiSelect, searchBox, matchesSearch } from '../core/ui.js';
 import { historyButton } from './activity.js';
 import { changedFields, mergeById } from '../core/form-merge.js';
+import { isCreditNote, creditNotesOf, creditStatusLabel, isFullyCredited } from '../core/credit-notes.js';
 import { upsert, softDelete, listActive, newId, formatMoney, formatEUR, toEUR, byId, getPeopleOwners, getPersonName } from '../core/data.js';
 import { CURRENCIES, OWNERS, STREAMS, SERVICE_STREAMS } from '../core/config.js';
 import { navigate } from '../core/router.js';
@@ -233,7 +234,8 @@ export function openDetail(id) {
       tr.appendChild(el('td', {}, i.number || '—'));
       tr.appendChild(el('td', {}, fmtDate(i.issueDate)));
       tr.appendChild(el('td', {}, fmtDate(i.dueDate)));
-      tr.appendChild(el('td', {}, el('span', { class: `badge ${statusCss}` }, i.status)));
+      tr.appendChild(el('td', {}, el('span', { class: `badge ${statusCss}` }, isCreditNote(i) ? `Credit note · ${creditStatusLabel(i)}`
+        : i.status !== 'draft' && isFullyCredited(state.db.invoices, i) ? 'Credited' : i.status)));
       tr.appendChild(el('td', { class: 'right num' }, formatMoney(i.total, i.currency, { maxFrac: 0 })));
       const actions = el('td', { class: 'right', style: 'white-space:nowrap' });
       const editBtn = button('Edit', { variant: 'sm ghost', onClick: async (e) => {
@@ -250,6 +252,10 @@ export function openDetail(id) {
       }});
       const deleteBtn = button('Delete', { variant: 'sm danger', onClick: async (e) => {
         e.stopPropagation();
+        if (creditNotesOf(state.db.invoices, i.id).length) {
+          toast('This invoice has a credit note. Delete the credit note first.', 'warning', 6000);
+          return;
+        }
         const ok = await confirmDialog(`Delete invoice ${i.number || i.id}?`, { danger: true, okLabel: 'Delete' });
         if (!ok) return;
         softDelete('invoices', i.id);

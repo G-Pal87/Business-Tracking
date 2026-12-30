@@ -2624,7 +2624,7 @@ function buildTrashCard() {
       actions.appendChild(button('Restore', {
         variant: 'sm ghost',
         onClick: () => {
-          restoreRecord(collection, item.id);
+          if (!restoreRecord(collection, item.id)) return;
           markDirty();
           toast('Restored', 'success');
           renderCard(colSel.value);

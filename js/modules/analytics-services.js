@@ -867,9 +867,11 @@ function buildView(gF, curRange, cmpRange, onChange, collectionCard) {
     dso <= 60 ? 'Review follow-up cadence' : 'Collections at risk';
 
   // Fix 6 — Average Invoice Size: total invoiced ÷ count of non-draft invoices
-  const avgInvValue = nonDraft.length > 0 ? invoicedTotal / nonDraft.length : null;
-  const deltaAvgInv = (avgInvValue !== null && cmpData && cmpData.nonDraft.length > 0)
-    ? safePct(avgInvValue, cmpData.invoicedTotal / cmpData.nonDraft.length) : null;
+  // Credit notes lower the total but are not invoices themselves.
+  const billed = list => list.filter(i => i.docType !== 'credit_note').length;
+  const avgInvValue = billed(nonDraft) > 0 ? invoicedTotal / billed(nonDraft) : null;
+  const deltaAvgInv = (avgInvValue !== null && cmpData && billed(cmpData.nonDraft) > 0)
+    ? safePct(avgInvValue, cmpData.invoicedTotal / billed(cmpData.nonDraft)) : null;
 
   // Draft invoice totals for Fix 6 draft summary
   const draftInvs  = kpiBase.filter(i => i.status === 'draft');
@@ -976,11 +978,11 @@ function buildView(gF, curRange, cmpRange, onChange, collectionCard) {
   // Fix 6 — Average Invoice Size KPI
   kpiRow3.appendChild(mkKpiCard({
     label:    'Avg Invoice Size',
-    value:    nonDraft.length > 0 ? formatEUR(invoicedTotal / nonDraft.length) : '—',
-    subtitle: avgInvValue !== null ? `${nonDraft.length} invoice${nonDraft.length !== 1 ? 's' : ''}` : 'No invoices',
+    value:    avgInvValue !== null ? formatEUR(avgInvValue) : '—',
+    subtitle: avgInvValue !== null ? `${billed(nonDraft)} invoice${billed(nonDraft) !== 1 ? 's' : ''}` : 'No invoices',
     delta:    deltaAvgInv,
     compLabel: cmpRange?.label,
-    compValue: (cmpData && cmpData.nonDraft.length > 0) ? formatEUR(cmpData.invoicedTotal / cmpData.nonDraft.length) : undefined,
+    compValue: (cmpData && billed(cmpData.nonDraft) > 0) ? formatEUR(cmpData.invoicedTotal / billed(cmpData.nonDraft)) : undefined,
     explain: {
       title: 'Avg Invoice Size', formula: 'Invoiced Revenue ÷ Count of non-draft invoices',
       inputs: [

@@ -4,6 +4,7 @@ import { MASTER_CURRENCY, EXPENSE_CATEGORIES } from './config.js';
 import { today, toast } from './ui.js';
 import { daysInMonth, diffDaysYmd, addMonthsYmd, addDaysYmd } from './dates.js';
 import { combineInstalments, isInstalmentKey, baseKey } from './airbnb-instalments.js';
+import { isCreditNote, creditNotesOf, followOriginal, restoreBlocker } from './credit-notes.js';
 
 const _fmtCache    = new Map();
 const _numFmtCache = new Map();
@@ -451,7 +452,16 @@ export function upsert(collection, item) {
   }
   ix?.set(item.id, item);
   markDirty(collection);
+  if (collection === 'invoices' && !isCreditNote(item)) _updateCreditNotes(item);
   return item;
+}
+
+// A credit note against an unpaid invoice follows it (paid when it is paid).
+function _updateCreditNotes(invoice) {
+  for (const note of creditNotesOf(state.db.invoices, invoice.id)) {
+    const next = followOriginal(note, invoice);
+    if (['status', 'dueDate', 'paidDate'].some(k => next[k] !== note[k])) upsert('invoices', { ...next });
+  }
 }
 
 // WARNING: internal / machine-generated records only.
@@ -1966,7 +1976,16 @@ function _undelete(collection, id) {
   return item;
 }
 
+// A credit note that no longer fits its invoice stays in Trash, with a reason.
+function _noteBlocked(collection, id) {
+  const note = collection === 'invoices' && (state.db.invoices || []).find(i => i.id === id && i.deletedAt);
+  const reason = note && isCreditNote(note) && restoreBlocker(state.db.invoices, note);
+  if (reason) _restoreWarn(reason);
+  return !!reason;
+}
+
 export function restoreRecord(collection, id) {
+  if (_noteBlocked(collection, id)) return false;
   const item = _undelete(collection, id);
   if (!item) return false;
   runBatch(() => _relink(collection, item));
@@ -1984,6 +2003,15 @@ function _restoreWarn(message) {
 function _relink(collection, item) {
   if (collection === 'payments') _relinkPayment(item);
   else if (collection === 'expenses') _relinkExpense(item);
+  // The invoice may have been paid while its credit note was in Trash, or the
+  // other way round.
+  else if (collection === 'invoices') {
+    const original = isCreditNote(item) ? byId('invoices', item.creditOfId) : item;
+    for (const note of creditNotesOf(state.db.invoices, original?.id)) {
+      const next = followOriginal(note, original);
+      if (['status', 'dueDate', 'paidDate'].some(k => next[k] !== note[k])) upsert('invoices', { ...next });
+    }
+  }
   // A restored lease makes its property rented again, as deleting it freed it.
   else if (collection === 'tenants') syncPropertyStatus(item.propertyId);
 }
@@ -2126,7 +2154,10 @@ export function restoreRecords(records) {
     // All of them first, so records selected together don't look missing to
     // each other while their links are put back.
     const restored = [];
-    for (const { collection, id } of records) {
+    // Invoices before their credit notes, so both can be restored together.
+    const isNote = r => r.collection === 'invoices' && isCreditNote((state.db.invoices || []).find(i => i.id === r.id));
+    for (const { collection, id } of [...records].sort((a, b) => isNote(a) - isNote(b))) {
+      if (_noteBlocked(collection, id)) continue;
       const item = _undelete(collection, id);
       if (item) restored.push([collection, item]);
     }
