@@ -10,7 +10,7 @@ import { navigate } from '../core/router.js';
 import { loadLib } from '../core/libs.js';
 import { redactForDebug } from '../core/redact.js';
 import { downloadBytes, fmtFileSize, MAX_UPLOAD_BYTES, storagePathWithExt } from '../core/files.js';
-import { patchSettings, upsert, softDelete, listActive, byId, newId, formatMoney, listDeletedRecords, restoreRecord, permanentlyDeleteRecord, restoreRecords, permanentlyDeleteRecords, purgeDeletedRecords, reapplyRuleToAllPayments, previewRuleApplication, runAllReservationExpenseRules, formatRuleConflictWarning, activityLogEnabled, setActivityLogEnabled, clearActivityLog, ACTIVITY_COLLECTION } from '../core/data.js';
+import { patchSettings, upsert, softDelete, listActive, byId, newId, formatMoney, listDeletedRecords, restoreRecord, keepBusinessDetails, permanentlyDeleteRecord, restoreRecords, permanentlyDeleteRecords, purgeDeletedRecords, reapplyRuleToAllPayments, previewRuleApplication, runAllReservationExpenseRules, formatRuleConflictWarning, activityLogEnabled, setActivityLogEnabled, clearActivityLog, ACTIVITY_COLLECTION } from '../core/data.js';
 import { setDb } from '../core/state.js';
 import { CURRENCIES, SERVICE_UNITS, STREAMS, SERVICE_STREAMS, EXPENSE_CATEGORIES, AIRBNB_TAX_PCT, AIRBNB_CLEANING_FEE } from '../core/config.js';
 import { strategySettings, STRATEGY_LABEL, DEFAULTS as STRATEGY_DEFAULTS } from '../core/pricing-strategy.js';
@@ -1745,7 +1745,7 @@ function buildBusinessCard() {
     if (swift && !BIC_RE.test(swift)) problems.push('SWIFT must be 8 or 11 characters (e.g. OTPVHUHBXXX).');
     if (problems.length && !(await confirmDialog(`${problems.join(' ')} Save anyway?`, { okLabel: 'Save anyway' }))) return;
     if (reg   && !/^[A-Z0-9][A-Z0-9 \-\.]{3,}$/i.test(reg)) { toast('Company registration number looks incorrect', 'warning'); }
-    state.db.settings.business = {
+    const business = {
       ...b,
       name: nameI.value.trim(),
       email: emailI.value.trim(),
@@ -1757,6 +1757,9 @@ function buildBusinessCard() {
       swift,
       invoiceTemplate: tplS.value
     };
+    // Invoices already issued keep the details they were issued with.
+    keepBusinessDetails(state.db.settings.business, business);
+    state.db.settings.business = business;
     markDirty();
     toast('Saved', 'success');
   }});

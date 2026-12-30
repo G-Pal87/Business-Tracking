@@ -22,7 +22,7 @@ const PII_KEY = new RegExp([
 // (a property or service name is kept; a tenant's or a file's name isn't).
 const NAME_KEY = /^(name|full.?name|first.?name|last.?name|display.?name|user.?name|file.?name|original.?name)$/i;
 const NAME_CONTEXTS = new Set([
-  'users', 'tenants', 'clients', 'people', 'vendors', 'team', 'business', 'engagements',
+  'users', 'tenants', 'clients', 'issuedTo', 'issuedBy', 'people', 'vendors', 'team', 'business', 'engagements',
   'documents', 'receipt', 'receipts', 'attachments', 'files', 'guests', 'contacts', 'owners',
   'reservationExpenseRules'
 ]);

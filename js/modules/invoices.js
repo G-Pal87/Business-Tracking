@@ -14,6 +14,7 @@ import { loadLib } from '../core/libs.js';
 import { downloadCsv, findAmountsInText } from '../core/csv.js';
 import { invoiceDateFrom, summaryLineKind, importedTax, nextSequence, headerFromLines, splitQuantity } from '../core/invoice-import.js';
 import { isCreditNote, CREDIT_NUMBER, creditNotesOf, creditedTotal, isFullyCredited, nextCreditNumber, creditTotals, followOriginal, isSettledByCredit, creditStatusLabel, printable } from '../core/credit-notes.js';
+import { issuedClient, issuedBusiness, holdsDetails, clientOf, businessOf } from '../core/issued-details.js';
 
 // Returns the display status for an invoice. Sent invoices past their due date
 // are shown as overdue without changing the stored value.
@@ -766,6 +767,12 @@ export function openBuilder(existing, { onSaved, defaults = null } = {}) {
   body.appendChild(el('div', { class: 'form-row horizontal' }, formRow('Client', clientS), formRow('Owner', ownerS)));
   body.appendChild(el('div', { class: 'form-row horizontal' }, formRow('Invoice No', numberI), formRow('Status', statusS)));
   body.appendChild(namePreviewEl);
+  // An issued invoice keeps its details; correcting them is a deliberate tick.
+  const refreshI = el('input', { type: 'checkbox' });
+  if (existing?.issuedTo || existing?.issuedBy) {
+    body.appendChild(el('label', { style: 'display:flex;gap:8px;align-items:center;font-size:13px;margin-bottom:10px' },
+      refreshI, 'Replace the client and business details on this issued invoice with the current ones'));
+  }
   body.appendChild(el('div', { class: 'form-row horizontal' }, formRow('Issue Date', issueI), formRow('Due Date', dueI)));
   // Paid date — when the money came in (cash-flow views use it; tax/P&L stay
   // on the issue date). Shown only while the status is Paid; switching to
@@ -942,6 +949,8 @@ export function openBuilder(existing, { onSaved, defaults = null } = {}) {
       notes:     notesT.value,
       number:    numberI.value.trim() || String(nextInvoiceSequence((issueI.value || today()).slice(0, 4), inv.id))
     };
+    if (refreshI.checked || (existing && clientS.value !== existing.clientId)) delete snap.issuedTo;
+    if (refreshI.checked) delete snap.issuedBy;
     previewInvoice(snap, clientS.value);
   }});
   const save = button('Save Invoice', { variant: 'primary', onClick: async () => {
@@ -994,6 +1003,15 @@ export function openBuilder(existing, { onSaved, defaults = null } = {}) {
       if (inv.total < creditedTotal(state.db.invoices, inv.id) - 0.005) {
         toast('The total cannot be less than what has been credited', 'danger'); return;
       }
+    }
+
+    // Set before the PDF is built, so it prints what the record keeps.
+    if (!holdsDetails(inv)) { delete inv.issuedTo; delete inv.issuedBy; }
+    else {
+      if (refreshI.checked || !inv.issuedTo || inv.clientId !== existing?.clientId) {
+        inv.issuedTo = issuedClient(byId('clients', inv.clientId));
+      }
+      if (refreshI.checked || !inv.issuedBy) inv.issuedBy = issuedBusiness(state.db.settings?.business);
     }
 
     // Generate and upload PDF BEFORE upsert so the doSave debounce doesn't
@@ -1132,6 +1150,9 @@ export function openCreditNote(existing, original, { onSaved } = {}) {
     const year = (issueI.value || today()).slice(0, 4);
     const note = {
       ...(existing || { id: newId('inv'), docType: 'credit_note', creditOfId: original.id, creditMode: mode }),
+      // The same details as the invoice it corrects.
+      issuedTo: existing?.issuedTo || original.issuedTo || issuedClient(byId('clients', original.clientId)),
+      issuedBy: existing?.issuedBy || original.issuedBy || issuedBusiness(state.db.settings?.business),
       creditOfNumber: original.number || '',
       creditOfDate: original.issueDate || '',
       number: numberI.value.trim() || nextCreditNumber(state.db.invoices, year, existing?.id),
@@ -1320,10 +1341,9 @@ function renderLuxuryPreview(inv, client, biz) {
 function previewInvoice(record, clientId) {
   const credit = isCreditNote(record);
   const inv    = credit ? printable(record) : record;
-  const client = byId('clients', clientId) || {};
-  const biz    = credit
-    ? { ...state.db.settings?.business, iban: '', bic: '', swift: '' }
-    : state.db.settings?.business || {};
+  const client = clientOf(record, byId('clients', clientId));
+  const issuedBy = businessOf(record, state.db.settings?.business);
+  const biz    = credit ? { ...issuedBy, iban: '', bic: '', swift: '' } : issuedBy;
   const tpl    = state.db.settings?.business?.invoiceTemplate || 'standard';
   const body   = el('div', {});
   const preview = el('div', { class: 'invoice-preview' });

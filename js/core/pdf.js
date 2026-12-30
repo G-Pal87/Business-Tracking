@@ -4,6 +4,7 @@ import { state } from './state.js';
 import { fmtDate, toast } from './ui.js';
 import { loadLib } from './libs.js';
 import { isCreditNote, printable } from './credit-notes.js';
+import { clientOf, businessOf } from './issued-details.js';
 
 export const PDF_TEMPLATES = [
   { value: 'standard',  label: 'Standard',      description: 'Clean two-column header, light table' },
@@ -362,8 +363,8 @@ function renderNotes(doc, invoice, y, margin) {
 // ── Template: Standard ────────────────────────────────────────────────────────
 async function renderStandard(doc, invoice) {
   await loadAllFonts(doc);
-  const client = byId('clients', invoice.clientId) || {};
-  const biz    = forDocument(state.db.settings?.business || {}, invoice);
+  const client = clientOf(invoice, byId('clients', invoice.clientId));
+  const biz    = forDocument(businessOf(invoice, state.db.settings?.business), invoice);
   const team   = (state.db.settings?.team || []).find(t => t.id === invoice.owner);
   const ownerName = team?.name || (invoice.owner === 'rita' ? 'Rita' : invoice.owner === 'you' ? 'Owner' : 'Team');
 
@@ -435,8 +436,8 @@ async function renderStandard(doc, invoice) {
 // ── Template: Corporate Navy ──────────────────────────────────────────────────
 async function renderCorporate(doc, invoice) {
   await loadAllFonts(doc);
-  const client = byId('clients', invoice.clientId) || {};
-  const biz    = forDocument(state.db.settings?.business || {}, invoice);
+  const client = clientOf(invoice, byId('clients', invoice.clientId));
+  const biz    = forDocument(businessOf(invoice, state.db.settings?.business), invoice);
   const team   = (state.db.settings?.team || []).find(t => t.id === invoice.owner);
   const ownerName = team?.name || (invoice.owner === 'rita' ? 'Rita' : invoice.owner === 'you' ? 'Owner' : 'Team');
 
@@ -550,8 +551,8 @@ async function renderCorporate(doc, invoice) {
 // ── Template: Minimal ─────────────────────────────────────────────────────────
 async function renderMinimal(doc, invoice) {
   await loadAllFonts(doc);
-  const client = byId('clients', invoice.clientId) || {};
-  const biz    = forDocument(state.db.settings?.business || {}, invoice);
+  const client = clientOf(invoice, byId('clients', invoice.clientId));
+  const biz    = forDocument(businessOf(invoice, state.db.settings?.business), invoice);
   const team   = (state.db.settings?.team || []).find(t => t.id === invoice.owner);
   const ownerName = team?.name || (invoice.owner === 'rita' ? 'Rita' : invoice.owner === 'you' ? 'Owner' : 'Team');
 
@@ -659,8 +660,8 @@ async function renderMinimal(doc, invoice) {
 async function renderLuxury(doc, invoice) {
   await loadAllFonts(doc);
 
-  const client = byId('clients', invoice.clientId) || {};
-  const biz    = forDocument(state.db.settings?.business || {}, invoice);
+  const client = clientOf(invoice, byId('clients', invoice.clientId));
+  const biz    = forDocument(businessOf(invoice, state.db.settings?.business), invoice);
 
   const W    = 595.28;
   const ML   = 42;          // 56px * 0.744

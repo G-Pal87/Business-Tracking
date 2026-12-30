@@ -5,6 +5,7 @@ import { today, toast } from './ui.js';
 import { daysInMonth, diffDaysYmd, addMonthsYmd, addDaysYmd } from './dates.js';
 import { combineInstalments, isInstalmentKey, baseKey } from './airbnb-instalments.js';
 import { isCreditNote, creditNotesOf, followOriginal, restoreBlocker } from './credit-notes.js';
+import { holdsDetails, issuedClient, issuedBusiness, clientChanged, businessChanged } from './issued-details.js';
 
 const _fmtCache    = new Map();
 const _numFmtCache = new Map();
@@ -453,7 +454,22 @@ export function upsert(collection, item) {
   ix?.set(item.id, item);
   markDirty(collection);
   if (collection === 'invoices' && !isCreditNote(item)) _updateCreditNotes(item);
+  if (collection === 'clients' && prev && prev !== item && clientChanged(prev, item)) {
+    _keepIssued('issuedTo', issuedClient(prev), i => i.clientId === item.id);
+  }
   return item;
+}
+
+// Before client or business details change, issued invoices that don't hold
+// their own copy yet are given the old ones.
+function _keepIssued(field, details, applies) {
+  for (const inv of [...(state.db.invoices || [])]) {
+    if (holdsDetails(inv) && !inv[field] && applies(inv)) upsert('invoices', { ...inv, [field]: details });
+  }
+}
+
+export function keepBusinessDetails(previous, next) {
+  if (businessChanged(previous, next)) runBatch(() => _keepIssued('issuedBy', issuedBusiness(previous), () => true));
 }
 
 // A credit note against an unpaid invoice follows it (paid when it is paid).
