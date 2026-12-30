@@ -454,7 +454,10 @@ function build() {
   // 200 rows at a time ("Show more" for the rest) — sort + search still
   // cover every row; the footer count/totals below include paged-out rows.
   const sortFilter = attachSortFilter(tableWrap, { initialCol: _sortCol, initialDir: _sortDir, initialSearch: _invSearch, onSortChange: (c, d) => { _sortCol = c; _sortDir = d; }, onSearchChange: v => { _invSearch = v; }, pageSize: 200 });
+  // Set by each renderTable: keeps the selection in step with the search box.
+  let followSearch = () => {};
   tableWrap.addEventListener('sf:filter', () => {
+    followSearch();
     const countEl = tableWrap.querySelector('.table-footer-count');
     const paidEl  = tableWrap.querySelector('.table-footer-paid');
     const totalEl = tableWrap.querySelector('.table-footer-total');
@@ -483,6 +486,7 @@ function build() {
     const token = ++_invRenderToken;
     selected.clear();
     syncBulkActions();
+    followSearch = () => {};
     tableWrap.innerHTML = '';
 
     const allInvs = listActive('invoices');
@@ -562,6 +566,15 @@ function build() {
     ));
 
     const rowChks = [];
+    const chkById = new Map(); // invoice id → { chk, tr }
+    // The rows the search box lets through (including ones behind "Show more").
+    const matching = () => [...chkById].filter(([, x]) => x.tr.style.display !== 'none');
+    const syncSelectAll = () => {
+      const shownRows = matching();
+      const n = shownRows.filter(([id]) => selected.has(id)).length;
+      selectAllChk.indeterminate = n > 0 && n < shownRows.length;
+      selectAllChk.checked = shownRows.length > 0 && n === shownRows.length;
+    };
     const clientMap = new Map(listActive('clients').map(c => [c.id, c]));
     let idx = 0;
 
@@ -575,13 +588,12 @@ function build() {
       chk.onclick = e => e.stopPropagation();
       chk.onchange = () => {
         if (chk.checked) selected.add(r.id); else selected.delete(r.id);
-        const n = rowChks.filter(c => c.checked).length;
-        selectAllChk.indeterminate = n > 0 && n < rows.length;
-        selectAllChk.checked = n === rows.length;
+        syncSelectAll();
         syncBulkActions();
       };
 
       const tr = el('tr');
+      chkById.set(r.id, { chk, tr });
       tr.dataset.eur = String(toEUR(r.total, r.currency, r.issueDate));
       tr.dataset.paid = eff === 'paid' ? '1' : '0';
       const chkTd = el('td', { style: 'width:36px' }); chkTd.appendChild(chk);
@@ -622,6 +634,7 @@ function build() {
           renderTable();
         }
       }}));
+      actions.dataset.nosearch = '1';
       tr.appendChild(actions);
       tr.onclick = () => openPreview(r.id);
       return tr;
@@ -640,14 +653,25 @@ function build() {
         requestAnimationFrame(renderChunk);
       } else {
         tb.appendChild(frag);
+        // A row the search hides is never left selected, so bulk delete and
+        // ZIP act only on what is on screen.
+        followSearch = () => {
+          for (const [id, { chk, tr }] of chkById) {
+            if (tr.style.display === 'none' && selected.delete(id)) chk.checked = false;
+          }
+          syncSelectAll();
+          syncBulkActions();
+        };
         // Rows landing in a later frame go into the already-attached <tbody>,
         // which attachSortFilter's observer doesn't watch — re-apply the
         // saved sort, search and paging to them.
         if (rows.length > 120) sortFilter.refresh();
         selectAllChk.onchange = () => {
-          rowChks.forEach(c => { c.checked = selectAllChk.checked; });
-          selectAllChk.indeterminate = false;
-          if (selectAllChk.checked) rows.forEach(r => selected.add(r.id)); else selected.clear();
+          const on = selectAllChk.checked;
+          selected.clear();
+          rowChks.forEach(c => { c.checked = false; });
+          if (on) for (const [id, { chk }] of matching()) { chk.checked = true; selected.add(id); }
+          syncSelectAll();
           syncBulkActions();
         };
       }

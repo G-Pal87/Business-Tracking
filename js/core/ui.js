@@ -1004,7 +1004,12 @@ export function attachSortFilter(tableWrap, { placeholder = 'Filter rows…', in
   let rowText = new WeakMap();
   const textOf = tr => {
     let t = rowText.get(tr);
-    if (t === undefined) { t = tr.textContent.toLowerCase(); rowText.set(tr, t); }
+    if (t === undefined) {
+      // Cells marked data-nosearch (row buttons) aren't something to search for.
+      const skip = tr.querySelector(':scope > [data-nosearch]');
+      t = (skip ? [...tr.cells].filter(c => c !== skip).map(c => c.textContent).join('') : tr.textContent).toLowerCase();
+      rowText.set(tr, t);
+    }
     return t;
   };
   const textObs = new MutationObserver(() => { rowText = new WeakMap(); });

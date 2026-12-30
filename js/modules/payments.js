@@ -1246,7 +1246,18 @@ function buildScheduleSection(wrap) {
       initialCol: _schedSortCol, initialDir: _schedSortDir, initialSearch: _schedSearch,
       onSortChange: (c, d) => { _schedSortCol = c; _schedSortDir = d; },
       onSearchChange: v => { _schedSearch = v; },
-      onFilter: matched => { selScope = matched.filter(s => s.linkedPaymentId); syncSelectAll(); },
+      onFilter: matched => {
+        selScope = matched.filter(s => s.linkedPaymentId);
+        // A row the search hides is never left selected for bulk delete.
+        const inScope = new Set(selScope.map(s => s.linkedPaymentId));
+        for (const id of [...selected]) {
+          if (inScope.has(id)) continue;
+          selected.delete(id);
+          for (const c of chkEls.get(id) || []) c.checked = false;
+        }
+        syncSelectAll();
+        syncDeleteBtn();
+      },
       initialShown: schedShown, onShownChange: n => { schedShown = n; }
     });
   };
