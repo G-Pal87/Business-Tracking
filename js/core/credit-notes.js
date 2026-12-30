@@ -99,13 +99,8 @@ export function creditStatusLabel(note) {
   return note.status === 'paid' ? 'Applied' : 'Issued';
 }
 
-// The note as printed: positive figures under a "Credit Note" title.
+// The note as printed: amounts, tax and total negative as stored; only the
+// quantity is shown without its minus sign ("4 day" at the rate, amount -1,000).
 export function printable(note) {
-  return {
-    ...note,
-    subtotal: Math.abs(Number(note.subtotal) || 0),
-    tax: Math.abs(Number(note.tax) || 0),
-    total: Math.abs(Number(note.total) || 0),
-    lineItems: (note.lineItems || []).map(l => ({ ...l, quantity: Math.abs(l.quantity), total: Math.abs(l.total) }))
-  };
+  return { ...note, lineItems: (note.lineItems || []).map(l => ({ ...l, quantity: Math.abs(l.quantity) })) };
 }

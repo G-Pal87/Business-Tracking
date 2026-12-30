@@ -989,7 +989,7 @@ export async function generateInvoicePDF(invoice, templateOverride) {
   doc.setCreationDate(invoice.issueDate ? new Date(invoice.issueDate) : new Date(0));
   doc.setFileId(await stableFileId(invoice.id));
 
-  // Credit notes are stored as negative amounts and printed as positive ones.
+  // Credit notes print their negative amounts; see printable().
   if (isCreditNote(invoice)) invoice = printable(invoice);
 
   const tpl = templateOverride || state.db.settings?.business?.invoiceTemplate || 'standard';

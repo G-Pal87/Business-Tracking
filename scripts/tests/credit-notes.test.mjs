@@ -37,12 +37,12 @@ test('a note against an unpaid invoice is applied when the invoice is paid', () 
   assert.equal(creditStatusLabel(applied), 'Applied');
 });
 
-test('a refund note is left as entered and prints positive figures', () => {
+test('a refund note is left as entered and prints negative amounts', () => {
   const refund = note({ creditMode: 'refund' });
   assert.equal(followOriginal(refund, { ...original, status: 'paid' }), refund);
   assert.equal(creditStatusLabel(refund), 'Refund due');
   const p = printable(refund);
-  assert.deepEqual([p.total, p.tax, p.lineItems[0].quantity], [1190, 190, 4]);
+  assert.deepEqual([p.total, p.tax, p.lineItems[0].total, p.lineItems[0].quantity], [-1190, -190, -1000, 4]);
 });
 
 test('a deleted note only comes back when it still fits its invoice', () => {

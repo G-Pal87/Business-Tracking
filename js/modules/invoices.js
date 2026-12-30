@@ -1097,7 +1097,7 @@ export function openCreditNote(existing, original, { onSaved } = {}) {
   const totalsDiv = el('div', { style: 'margin-top:12px;font-weight:700' });
   const recalc = () => {
     const t = creditTotals(lines, original);
-    totalsDiv.textContent = `Credit: ${formatMoney(Math.abs(t.total), original.currency)} (including ${t.taxRate}% tax)`;
+    totalsDiv.textContent = `Credit: ${formatMoney(t.total, original.currency)} (including ${t.taxRate}% tax)`;
   };
   const draw = () => {
     linesList.innerHTML = '';
