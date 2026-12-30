@@ -600,7 +600,7 @@ function build() {
       actions.appendChild(button('View', { variant: 'sm ghost', onClick: (e) => { e.stopPropagation(); openPDFViewer(r); }}));
       actions.appendChild(button('PDF', { variant: 'sm ghost', onClick: (e) => {
         e.stopPropagation();
-        if (r.source === 'pdf_import' && (r.pdfPath || r.pdfData)) downloadOriginalPDF(r); else downloadInvoicePDF(r, `${invoicePdfFilename(r)}.pdf`);
+        if (r.source === 'pdf_import' && (r.pdfPath || r.pdfData)) downloadOriginalPDF(r); else downloadInvoicePDF(r, `${invoicePdfCanonicalName(r)}.pdf`);
       }}));
       actions.appendChild(button('Edit', { variant: 'sm ghost', onClick: (e) => { e.stopPropagation(); openBuilder(r); }}));
       if (!isCreditNote(r) && ['sent', 'overdue', 'paid'].includes(r.status) && !isFullyCredited(state.db.invoices, r)) {
@@ -1455,7 +1455,7 @@ function previewInvoice(record, clientId) {
   }
 
   const pdfBtn = button('Download PDF', { variant: 'primary', onClick: () => {
-    if (inv.source === 'pdf_import' && (inv.pdfPath || inv.pdfData)) downloadOriginalPDF(inv); else downloadInvoicePDF(record, `${invoicePdfFilename(record)}.pdf`);
+    if (inv.source === 'pdf_import' && (inv.pdfPath || inv.pdfData)) downloadOriginalPDF(inv); else downloadInvoicePDF(record, `${invoicePdfCanonicalName(record)}.pdf`);
   }});
   // Stacked: previewing from the invoice builder must not throw the invoice away.
   const closeBtn = button('Close', { onClick: () => previewModal.close() });
@@ -1789,7 +1789,7 @@ async function extractPDFLinesOCR(pdf, onStatus) {
 }
 
 // For checks in the browser console and tests.
-export const _invoiceInternals = { parse: lines => parsePDFInvoice(lines), extract: buf => extractPDFLines(buf) };
+export const _invoiceInternals = { parse: lines => parsePDFInvoice(lines), extract: buf => extractPDFLines(buf), downloadOriginal: inv => downloadOriginalPDF(inv), view: inv => openPDFViewer(inv) };
 
 function parsePDFInvoice(lines, fallbackStream = 'customer_success') {
   const SKIP = /^(description|days|rate|amount|subtotal|vat|total|reg\s*no|vat\s*no|address|make\s*all|beneficiary|iban|bic|swift|bank|account|sort\s*code)/i;
@@ -1881,7 +1881,7 @@ async function downloadOriginalPDF(inv) {
     const url  = URL.createObjectURL(blob);
     const a    = document.createElement('a');
     a.href     = url;
-    a.download = `${inv.number || 'invoice'}.pdf`;
+    a.download = `${invoicePdfCanonicalName(inv)}.pdf`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   } catch (err) {
@@ -1893,6 +1893,10 @@ async function openPDFViewer(inv) {
   const hasAttached = inv.pdfPath || inv.pdfData;
   const titleLabel  = `Invoice ${inv.number || 'Preview'}`;
 
+  // The browser viewer's own download button would name the file after its
+  // random blob: address, so it is hidden: Download below names it properly.
+  const viewerUrl = url => `${url}#toolbar=0`;
+
   // Loading placeholder while we fetch
   const frame = el('iframe', { style: 'width:100%;height:70vh;border:none;display:block' });
   const loadMsg = el('div', { style: 'padding:24px;text-align:center;color:var(--text-muted)' }, 'Loading PDF…');
@@ -1900,7 +1904,7 @@ async function openPDFViewer(inv) {
 
   const dlBtn = button('Download', { variant: 'primary', onClick: () => {
     if (inv.source === 'pdf_import' && hasAttached) downloadOriginalPDF(inv);
-    else downloadInvoicePDF(inv, `${invoicePdfFilename(inv)}.pdf`);
+    else downloadInvoicePDF(inv, `${invoicePdfCanonicalName(inv)}.pdf`);
   }});
   let objectUrl = null;
   let closed = false;
@@ -1917,7 +1921,7 @@ async function openPDFViewer(inv) {
       const blob  = await resolveInvoiceBlob(inv);
       if (closed) return; // dismissed while loading
       objectUrl   = URL.createObjectURL(blob);
-      frame.src   = objectUrl;
+      frame.src   = viewerUrl(objectUrl);
       bodyWrap.replaceChildren(frame);
     } catch (err) {
       bodyWrap.replaceChildren(el('div', { style: 'padding:24px;color:var(--danger,#ef4444)' }, `Could not load PDF: ${err.message}`));
@@ -1929,7 +1933,7 @@ async function openPDFViewer(inv) {
       const blob = (await generateInvoicePDF(inv)).output('blob');
       if (closed) return; // dismissed while rendering
       objectUrl  = URL.createObjectURL(blob);
-      frame.src  = objectUrl;
+      frame.src  = viewerUrl(objectUrl);
       bodyWrap.replaceChildren(frame);
     } catch (err) {
       bodyWrap.replaceChildren(el('div', { style: 'padding:24px;color:var(--danger,#ef4444)' }, `Could not render invoice: ${err.message}`));
